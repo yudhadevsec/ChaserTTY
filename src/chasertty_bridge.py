@@ -10,7 +10,9 @@ repository root, or the path in CHASERTTY_CONFIG). Run tools/setup.py once to
 generate that file. The config file is gitignored and must never be committed.
 """
 import argparse
+import collections
 import json
+import queue
 import re
 import os
 import socket
@@ -19,9 +21,15 @@ import threading
 import time
 import uuid
 
+__version__ = "0.1.3"
+
 PT_HOST, PT_PORT = "127.0.0.1", 39000
 ENC = "utf-8"
 DEFAULT_APP_ID = "net.chasertty.bridge"
+
+
+class AuthError(RuntimeError):
+    """Packet Tracer rejected the APP_KEY. Retrying cannot fix this."""
 
 
 def load_config():
@@ -80,6 +88,8 @@ class OutputFilter:
         self._pending = ""     # partial text held while matching the echo
         self._last_prompt = "" # last prompt emitted at the end of output
         self._awaiting = False # a command was sent since the last prompt
+        self._pager_pending = ""  # partial --More-- marker split over chunks
+        self._more_shown = False  # last output ended with the pager marker
 
     def expect_echo(self, command):
         self._echo = command.strip() or None
@@ -108,13 +118,38 @@ class OutputFilter:
             if self._echo and text:
                 # First line was not the echo; keep the text as is.
                 self._echo = None
+        return self._clean_pager(text)
+
+    def _clean_pager(self, text):
         # Pager leftovers: after Space, Packet Tracer prefixes the next
-        # page with the --More-- marker, e.g. "--More-- resume" or
-        # "--More--\nrmdir". Drop the marker when real output follows it.
-        # A trailing marker is kept, it tells the user to press Space.
-        text = re.sub(r"--More--[ \t]+(?=\S)", "", text)
-        text = re.sub(r"--More--[ \t]*\r?\n(?=\S)", "", text)
-        return self._dedupe_prompt(text)
+        # page with the --More-- marker, e.g. "--More-- resume",
+        # "--More--\nrmdir", or the marker glued to the first word. Drop
+        # the marker when real output follows it. A trailing marker is
+        # kept, it tells the user to press Space. Only a marker at the
+        # start of a line counts, so banner text is left alone.
+        text = self._pager_pending + text
+        self._pager_pending = ""
+        # The marker can be split over two outputWritten chunks. Hold a
+        # trailing partial marker until the next chunk decides it.
+        match = re.search(r"(?:^|[\r\n])(--M(?:o(?:r(?:e(?:-(?:-)?)?)?)?)?)$", text)
+        if match:
+            self._pager_pending = match.group(1)
+            text = text[:match.start(1)]
+            if not text:
+                return ""
+        # Erase sequence some consoles send after the marker: backspaces
+        # and spaces that wipe it, then a carriage return.
+        text = re.sub(r"(^|[\r\n])--More--(?:\x08+[ ]*)+\r?", r"\1", text)
+        text = re.sub(r"(^|[\r\n])--More--[ \t]+(?=\S)", r"\1", text)
+        text = re.sub(r"(^|[\r\n])--More--[ \t]*\r?\n(?=\S)", r"\1", text)
+        text = re.sub(r"(^|[\r\n])--More--(?=\S)", r"\1", text)
+        text = self._dedupe_prompt(text)
+        if self._more_shown and text.strip():
+            # The marker from the previous page is still on screen. Wipe
+            # its line before the next page starts.
+            text = "\r        \r" + text.lstrip("\r\n")
+        self._more_shown = bool(re.search(r"--More--[ \t]*$", text))
+        return text
 
     def _dedupe_prompt(self, text):
         if not text:
@@ -142,7 +177,7 @@ def parse_input(buf, data):
     """Split PuTTY input into actions.
 
     Returns (remaining_buf, actions) where actions are ("command", text),
-    ("ctrl_c", "") or ("ctrl_z", ""). Control bytes are handled at once
+    ("space", ""), ("ctrl_c", "") or ("ctrl_z", ""). Control bytes are handled at once
     instead of being glued onto the next command line, which used to
     corrupt the session.
     """
@@ -163,6 +198,10 @@ def parse_input(buf, data):
         elif byte in (0x08, 0x7F):  # Backspace / Delete
             if current:
                 current.pop()
+        elif byte == 0x20 and not current:
+            # Space on an empty line is the pager key. Forward it at once,
+            # holding it until Enter meant --More-- never advanced.
+            actions.append(("space", ""))
         elif byte == 0x09:  # Tab: keep, IOS may complete on submit
             current.append(byte)
         elif byte >= 0x20:
@@ -184,6 +223,25 @@ class PTMP:
         self.on_output = None  # callback(str) for TerminalLine outputWritten
         self.pending = {}  # msg_id -> [event, result_parts]
         self.reader_started = False
+        self.send_lock = threading.Lock()
+        self.closed = threading.Event()
+
+    def _send(self, fields):
+        # The reader thread answers keep-alives while the session thread
+        # sends calls. Lock so two frames never interleave on the wire.
+        with self.send_lock:
+            self.sock.sendall(encode_frame(fields))
+
+    def close(self):
+        self.closed.set()
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
 
     def _frame(self):
         while b"\0" not in self.buf:
@@ -212,14 +270,19 @@ class PTMP:
             if self.on_output:
                 self.on_output(parts[6])
         elif kind == "6":  # keep-alive
-            _send(self.sock, [6])
+            self._send([6])
 
     def _reader(self):
         try:
             while True:
                 self._dispatch(self._frame())
         except Exception:
-            for slot in self.pending.values():
+            pass
+        finally:
+            # Wake every waiting call and tell the session loop at once,
+            # instead of leaving PuTTY hanging until the next command.
+            self.closed.set()
+            for slot in list(self.pending.values()):
                 slot[0].set()
             self.pending.clear()
 
@@ -230,23 +293,25 @@ class PTMP:
             threading.Thread(target=self._reader, daemon=True).start()
 
     def connect(self):
-        _send(self.sock, [0, "PTMP", "1", "{" + str(uuid.uuid4()) + "}",
+        self._send([0, "PTMP", "1", "{" + str(uuid.uuid4()) + "}",
                           "1", "1", "1", "1", time.strftime("%Y%m%d%H%M%S"),
                           "60", ":PTVER8.0.0.0000"])
         reply = self._frame()
         if not reply or len(reply) < 2 or reply[1] != "PTMP":
             raise RuntimeError(f"PTMP negotiation failed: {reply!r}")
-        _send(self.sock, [2, self.app_id])
+        self._send([2, self.app_id])
         self._frame()  # auth challenge
-        _send(self.sock, [4, self.app_id, self.app_key, ""])
+        self._send([4, self.app_id, self.app_key, ""])
         status = self._frame()
         if len(status) < 2 or status[1].lower() != "true":
-            raise RuntimeError("PTMP authentication failed. Check that the "
+            raise AuthError("PTMP authentication failed. Check that the "
                                "APP_KEY in config.local.json matches the key "
                                "in the registered ExApp.")
 
     def call(self, chain):
         """chain: list of (method, [(type_code, value), ...]). Returns value fields."""
+        if self.closed.is_set():
+            raise EOFError("Packet Tracer closed the connection")
         with self.lock:
             mid = self.mid
             self.mid += 1
@@ -258,8 +323,9 @@ class PTMP:
                 fields.append(0)
             slot = [threading.Event(), None]
             self.pending[mid] = slot
-            _send(self.sock, fields)
+            self._send(fields)
         if not slot[0].wait(30):
+            self.pending.pop(mid, None)
             raise TimeoutError("IPC call timed out")
         parts = slot[1]
         if parts is None:
@@ -269,76 +335,194 @@ class PTMP:
         return parts[2:]
 
     def subscribe_output(self, class_name, object_uuid):
-        _send(self.sock, [104, class_name, object_uuid, "outputWritten", "true"])
+        self._send([104, class_name, object_uuid, "outputWritten", "true"])
 
 
 def device_line(index):
     return [("network", []), ("getDeviceAt", [(4, index)]), ("getCommandLine", [])]
 
 
-def handle_client(client, device_index, app_id, app_key):
-    pt = PTMP(app_id, app_key)
-    try:
-        pt.connect()
-        pt.start_reader()
-        line = device_line(device_index)
-        name = pt.call([("network", []), ("getDeviceAt", [(4, device_index)]),
-                        ("getName", [])])[-1]
-        prompt = pt.call(line + [("getPrompt", [])])[-1]
-        line_uuid = pt.call(line + [("getObjectUuid", [])])[-1]
+def _open_device(pt, device_index, out_filter):
+    """Authenticate, subscribe to output, return (name, prompt, line)."""
+    pt.connect()
+    pt.start_reader()
+    line = device_line(device_index)
+    name = pt.call([("network", []), ("getDeviceAt", [(4, device_index)]),
+                    ("getName", [])])[-1]
+    if not name:
+        raise RuntimeError(f"no device at index {device_index} yet")
+    prompt = pt.call(line + [("getPrompt", [])])[-1]
+    line_uuid = pt.call(line + [("getObjectUuid", [])])[-1]
+    pt.subscribe_output("TerminalLine", line_uuid)
+    return name, prompt, line
 
-        out_filter = OutputFilter()
 
-        def forward(text):
-            cleaned = out_filter.feed(text)
-            if not cleaned:
-                return
-            try:
-                client.sendall(cleaned.replace("\r\n", "\n").replace("\n", "\r\n").encode(ENC))
-            except OSError:
-                pass
+def handle_client(client, device_index, app_id, app_key,
+                  pt_host=PT_HOST, pt_port=PT_PORT,
+                  reconnect_delay=1.0, max_delay=5.0):
+    """Serve one PuTTY session, reconnecting to Packet Tracer as needed.
 
-        pt.on_output = forward
-        pt.subscribe_output("TerminalLine", line_uuid)
+    Closing Packet Tracer, or connecting PuTTY before it is open, no
+    longer kills the session. The bridge keeps the PuTTY connection,
+    says what it is waiting for, and reconnects on its own when Packet
+    Tracer is back. Commands typed while disconnected are queued and
+    sent after reconnect, in order. A command that was being sent when
+    the connection dropped is not resent, so a config command can never
+    run twice. A wrong APP_KEY is reported and the session ends, since
+    retrying cannot fix it.
+    """
+    actions = queue.Queue(maxsize=200)
+    client_dead = threading.Event()
+    send_lock = threading.Lock()
 
-        client.sendall(f"ChaserTTY bridge connected to {name} (Packet Tracer IPC)\r\n".encode())
-        if prompt:
-            client.sendall(prompt.encode())
+    def send_client(text):
+        with send_lock:
+            client.sendall(text.encode(ENC))
 
+    def read_client():
         buf = b""
-        while True:
-            data = client.recv(4096)
-            if not data:
-                break
-            buf, actions = parse_input(buf, data)
-            for kind, command in actions:
-                if kind == "command":
-                    out_filter.expect_echo(command)
-                    # Type code 8 (string) is required; 9 (QString) is rejected.
-                    pt.call(line + [("enterCommand", [(8, command)])])
-                elif kind in ("ctrl_c", "ctrl_z"):
-                    # enterChar(byte, SpecialChar): byte type code 1, enum
-                    # type code 4. Verified against Packet Tracer 9.0.1.
-                    code = 3 if kind == "ctrl_c" else 26
-                    out_filter.expect_echo("")
-                    try:
-                        pt.call(line + [("enterChar", [(1, code), (4, 0)])])
-                    except Exception:
-                        fallback = "" if kind == "ctrl_c" else "end"
-                        pt.call(line + [("enterCommand", [(8, fallback)])])
-    except Exception as exc:  # noqa: BLE001
         try:
-            client.sendall(f"\r\n[ChaserTTY error] {exc}\r\n".encode())
+            while True:
+                data = client.recv(4096)
+                if not data:
+                    break
+                buf, parsed = parse_input(buf, data)
+                for action in parsed:
+                    actions.put(action)
         except OSError:
             pass
-        print(f"[ChaserTTY] client error: {exc}", flush=True)
+        finally:
+            client_dead.set()
+            actions.put(None)
+
+    threading.Thread(target=read_client, daemon=True).start()
+    queued = collections.deque()
+
+    def next_action(timeout):
+        if queued:
+            return queued.popleft()
+        try:
+            return actions.get(timeout=timeout)
+        except queue.Empty:
+            return "timeout"
+
+    def wait_retry(delay):
+        """Wait out a reconnect delay. False when PuTTY has gone away."""
+        deadline = time.monotonic() + delay
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return not client_dead.is_set()
+            try:
+                action = actions.get(timeout=min(remaining, 0.25))
+            except queue.Empty:
+                continue
+            if action is None:
+                return False
+            queued.append(action)
+
+    pt = None
+    delay = reconnect_delay
+    ever_connected = False
+    waiting_announced = False
+    try:
+        while not client_dead.is_set():
+            out_filter = OutputFilter()
+
+            def forward(text, out_filter=out_filter):
+                cleaned = out_filter.feed(text)
+                if not cleaned:
+                    return
+                try:
+                    send_client(cleaned.replace("\r\n", "\n")
+                                .replace("\n", "\r\n"))
+                except OSError:
+                    client_dead.set()
+
+            try:
+                pt = PTMP(app_id, app_key, host=pt_host, port=pt_port)
+                # Set before subscribing so no output is lost in between.
+                pt.on_output = forward
+                name, prompt, line = _open_device(pt, device_index, out_filter)
+            except AuthError as exc:
+                send_client(f"\r\n[ChaserTTY error] {exc}\r\n")
+                print(f"[ChaserTTY] client error: {exc}", flush=True)
+                return
+            except Exception as exc:  # noqa: BLE001
+                if pt is not None:
+                    pt.close()
+                    pt = None
+                if not waiting_announced:
+                    if ever_connected:
+                        send_client("\r\n[ChaserTTY] Packet Tracer disconnected. "
+                                    "Waiting to reconnect. Commands you type "
+                                    "now are queued.\r\n")
+                    else:
+                        send_client("[ChaserTTY] Waiting for Packet Tracer. "
+                                    "Open Packet Tracer and your topology, "
+                                    "this session connects on its own.\r\n")
+                    print(f"[ChaserTTY] waiting for Packet Tracer: {exc}",
+                          flush=True)
+                    waiting_announced = True
+                if not wait_retry(delay):
+                    return
+                delay = min(delay * 2, max_delay)
+                continue
+
+            delay = reconnect_delay
+            waiting_announced = False
+            verb = "reconnected to" if ever_connected else "connected to"
+            send_client(f"ChaserTTY {__version__} {verb} {name} "
+                        "(Packet Tracer IPC)\r\n")
+            if prompt:
+                send_client(prompt)
+            ever_connected = True
+            print(f"[ChaserTTY] {verb} {name}", flush=True)
+
+            while not client_dead.is_set() and not pt.closed.is_set():
+                action = next_action(0.25)
+                if action is None:
+                    return
+                if action == "timeout":
+                    continue
+                kind, command = action
+                try:
+                    if kind == "command":
+                        out_filter.expect_echo(command)
+                        # Type code 8 (string) is required; 9 is rejected.
+                        pt.call(line + [("enterCommand", [(8, command)])])
+                    elif kind == "space":
+                        try:
+                            pt.call(line + [("enterChar", [(1, 32), (4, 0)])])
+                        except EOFError:
+                            raise
+                        except Exception:
+                            pt.call(line + [("enterCommand", [(8, " ")])])
+                    elif kind in ("ctrl_c", "ctrl_z"):
+                        # enterChar(byte, SpecialChar): byte type code 1,
+                        # enum type code 4. Verified on Packet Tracer 9.0.1.
+                        code = 3 if kind == "ctrl_c" else 26
+                        out_filter.expect_echo("")
+                        try:
+                            pt.call(line + [("enterChar", [(1, code), (4, 0)])])
+                        except EOFError:
+                            raise
+                        except Exception:
+                            fallback = "" if kind == "ctrl_c" else "end"
+                            pt.call(line + [("enterCommand", [(8, fallback)])])
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[ChaserTTY] connection lost: {exc}", flush=True)
+                    break
+            if pt is not None:
+                pt.close()
+                pt = None
+    except OSError:
+        pass
     finally:
+        if pt is not None:
+            pt.close()
         try:
             client.close()
-        except OSError:
-            pass
-        try:
-            pt.sock.close()
         except OSError:
             pass
 
@@ -348,15 +532,25 @@ def main(argv=None):
     parser.add_argument("--device-index", type=int, default=1,
                         help="device index in the topology (Router0 is 1 in the test lab)")
     parser.add_argument("--port", type=int, default=2323)
+    parser.add_argument("--version", action="version",
+                        version=f"ChaserTTY {__version__}")
     args = parser.parse_args(argv)
 
-    app_id, app_key = load_config()
+    try:
+        app_id, app_key = load_config()
+    except (OSError, ValueError) as exc:
+        sys.exit(f"[ChaserTTY] Could not read the config file: {exc}. "
+                 "Run: python tools/setup.py --force")
     if not app_key:
         sys.exit("[ChaserTTY] No APP_KEY found. Run: python tools/setup.py")
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind(("127.0.0.1", args.port))
+    try:
+        server.bind(("127.0.0.1", args.port))
+    except OSError as exc:
+        sys.exit(f"[ChaserTTY] Cannot listen on 127.0.0.1:{args.port}: {exc}. "
+                 "Is the bridge already running?")
     server.listen(5)
     print(f"[ChaserTTY] listening on 127.0.0.1:{args.port} -> device index {args.device_index}",
           flush=True)

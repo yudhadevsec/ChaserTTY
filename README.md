@@ -63,6 +63,12 @@ python src\chasertty_bridge.py --device-index 1 --port 2323
 Then open PuTTY, set connection type to Raw, host `127.0.0.1`, port `2323`,
 and click Open. You should see the device prompt, for example `Router#`.
 
+Order does not matter. If Packet Tracer is not open yet, PuTTY shows a
+waiting message and connects on its own once Packet Tracer and your
+topology are open. If Packet Tracer closes mid-session, the PuTTY session
+stays open, commands you type are queued, and the bridge reconnects when
+Packet Tracer is back.
+
 `--device-index` selects the device by its index in the topology. In the test
 lab, index 0 was a power distribution device and index 1 was Router0.
 

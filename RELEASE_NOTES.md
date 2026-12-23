@@ -1,43 +1,57 @@
-# ChaserTTY v0.1.2
+# ChaserTTY v0.1.3
 
-Fix release for bugs found while testing v0.1.1 on a real machine.
-If you downloaded v0.1.1, use this version instead. The v0.1.1 tag is
-left as published, so the fix ships as v0.1.2.
+Stability release. No new features and no device behavior change, only
+reconnect and pager fixes before the v0.2.0 device picker work.
 
 ## Fixed
 
-- Authentication failed for every v0.1.1 download. The setup script wrote
-  the ExApp key with a lowercase XML tag, and Packet Tracer only reads
-  the uppercase tag. Setup now writes the correct tag. This was verified
-  on the test machine: after the fix and one ExApp re-registration, PuTTY
-  connected to Router0 and commands worked.
-- setup.bat was missing from the v0.1.1 release zip. The release workflow
-  now includes it, so the zip matches the setup steps in the README.
-- Pager leftovers are cleaned up. After --More-- paging, the next page no
-  longer starts with a stray marker glued to the first line. A trailing
-  marker is kept, since it tells you to press Space.
+- Automatic reconnect. If Packet Tracer closes mid-session, the PuTTY
+  session stays open, the bridge says it is waiting, and it reconnects on
+  its own when Packet Tracer is back. Commands typed while disconnected
+  are queued and sent after reconnect, in order. A command that was being
+  sent when the connection dropped is not resent.
+- Connecting PuTTY before Packet Tracer is open no longer hangs. PuTTY
+  shows a waiting message and connects once Packet Tracer and the topology
+  are open.
+- A wrong APP_KEY is reported in PuTTY and the session ends, instead of
+  retrying forever.
+- The --More-- pager works from PuTTY. Space on an empty line is forwarded
+  at once, before it was held until Enter and the page never advanced.
+- Pager cleanup is stronger. A marker split over two output chunks, a
+  marker glued to the first word of the next page, and the marker left on
+  screen from the previous page are all cleaned up. The trailing marker
+  still shows, it tells you to press Space.
+- Clear error messages when the config file is unreadable or the port is
+  already in use, instead of a traceback. The bridge also answers
+  --version, and the setup script writes the matching version.
 
 ## Tested
 
-- 23 unit tests pass without Packet Tracer, including new tests that guard
-  the uppercase key tag, the release zip contents, and pager cleanup.
-- The key tag fix was proven live on Windows with Cisco Packet Tracer
-  9.0.1 and Router0: show clock, show ip interface brief, and the help
-  listing with --More-- paging all worked from PuTTY.
-- The pager cleanup itself is covered by unit tests. It has not been
-  re-verified live in PuTTY yet.
+- 34 unit tests pass without Packet Tracer, including reconnect tests
+  against a fake PTMP server: Packet Tracer closes and returns, PuTTY
+  connects before Packet Tracer, and a wrong key ends the session.
+- Live on Windows with Cisco Packet Tracer 9.0.1 and Router0, on a test
+  port so the running session was not disturbed: show version paged with
+  two Space presses and the help listing with one, no pager leftovers, and
+  both ended on a clean Router# prompt.
+- The release zip was unpacked fresh, setup generated the uppercase KEY
+  tag and version 0.1.3, and the bridge from the zip ran and showed the
+  waiting message with Packet Tracer closed.
 
 ## Not tested yet
 
+- Closing and reopening the real Packet Tracer mid-session. Reconnect is
+  proven against the fake PTMP server, the live close test is left for the
+  user so an unsaved topology is never at risk.
 - Switches, PC command prompts, and other Packet Tracer versions.
-- Tab completion, arrow-key history, multiple simultaneous PuTTY sessions,
-  and automatic reconnect.
+- Tab completion, arrow-key history, and multiple simultaneous PuTTY
+  sessions.
 
 ## Quick start
 
 1. Double-click setup.bat, or run python tools/setup.py.
 2. Register extensions/chasertty.pta under Extensions, IPC, Configure Apps.
-   If you registered the v0.1.1 ExApp before, remove it first, then add the
+   If you registered an older ExApp before, remove it first, then add the
    new one. Do not run setup again after registering, each setup run makes
    a new key.
 3. Open your topology in Packet Tracer.

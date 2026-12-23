@@ -24,7 +24,7 @@ XML_TEMPLATE = """<?xml version='1.0' encoding='utf-8'?>
   <PT_VERSION>8.2</PT_VERSION>
   <IPC_VERSION>1.0</IPC_VERSION>
   <NAME>ChaserTTY</NAME>
-  <VERSION>0.1.1</VERSION>
+  <VERSION>0.1.3</VERSION>
   <ID>{app_id}</ID>
   <DESCRIPTION>PuTTY bridge for Cisco Packet Tracer CLI.</DESCRIPTION>
   <AUTHOR>ChaserTTY Project</AUTHOR>

@@ -4,7 +4,10 @@ They cover the PTMP frame codec and the IPC call field layout, which are the
 parts that broke during development (frame lengths, NUL fields, type codes).
 """
 import os
+import socket
 import sys
+import threading
+import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -61,9 +64,6 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(app_id, "net.example.test")
         self.assertEqual(app_key, "test-key")
 
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class OutputFilterTest(unittest.TestCase):
@@ -160,3 +160,237 @@ class PagerCleanupTest(unittest.TestCase):
         f = bridge.OutputFilter()
         self.assertEqual(f.feed("show   Show information\n--More-- "),
                          "show   Show information\n--More-- ")
+
+
+class PagerSpaceTest(unittest.TestCase):
+    def test_space_on_empty_line_forwarded_at_once(self):
+        buf, actions = bridge.parse_input(b"", b" ")
+        self.assertEqual(buf, b"")
+        self.assertEqual(actions, [("space", "")])
+
+    def test_space_inside_command_kept(self):
+        buf, actions = bridge.parse_input(b"", b"show clock\n")
+        self.assertEqual(actions, [("command", "show clock")])
+
+
+class PagerCleanupExtraTest(unittest.TestCase):
+    def test_marker_glued_to_content_dropped(self):
+        f = bridge.OutputFilter()
+        self.assertEqual(f.feed("--More--resume   Resume a session\n"),
+                         "resume   Resume a session\n")
+
+    def test_marker_split_over_chunks(self):
+        f = bridge.OutputFilter()
+        self.assertEqual(f.feed("page one\n--Mo"), "page one\n")
+        self.assertEqual(f.feed("re-- resume   Resume a session\n"),
+                         "resume   Resume a session\n")
+
+    def test_partial_marker_that_is_not_a_marker_kept(self):
+        f = bridge.OutputFilter()
+        self.assertEqual(f.feed("line\n--Mo"), "line\n")
+        self.assertEqual(f.feed("dem is up\n"), "--Modem is up\n")
+
+    def test_shown_marker_wiped_before_next_page(self):
+        f = bridge.OutputFilter()
+        self.assertEqual(f.feed("page one\n--More-- "), "page one\n--More-- ")
+        self.assertEqual(f.feed("--More-- resume\n"),
+                         "\r        \rresume\n")
+
+    def test_marker_in_banner_text_kept(self):
+        f = bridge.OutputFilter()
+        self.assertEqual(f.feed("type --More-- to continue\n"),
+                         "type --More-- to continue\n")
+
+
+class VersionTest(unittest.TestCase):
+    def test_setup_version_matches_bridge(self):
+        path = os.path.join(os.path.dirname(__file__), "..", "tools", "setup.py")
+        with open(path, encoding="utf-8") as fh:
+            setup = fh.read()
+        self.assertIn(f"<VERSION>{bridge.__version__}</VERSION>", setup)
+
+
+class FakePacketTracer:
+    """A PTMP server good enough to prove reconnect without Packet Tracer."""
+
+    def __init__(self, auth_ok=True):
+        self.auth_ok = auth_ok
+        self.commands = []
+        self.connections = 0
+        self.current = None
+        self.listener = None
+        self.port = None
+        self._lock = threading.Lock()
+
+    def start(self):
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.listener.bind(("127.0.0.1", self.port or 0))
+        self.listener.listen(5)
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while self.listener is not None:
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                return
+            with self._lock:
+                self.connections += 1
+                self.current = conn
+            threading.Thread(target=self._serve, args=(conn,),
+                             daemon=True).start()
+
+    def stop(self):
+        # Packet Tracer closed: listener and live connection both go away.
+        if self.listener is not None:
+            try:
+                self.listener.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self.listener.close()
+            self.listener = None
+        if self.current is not None:
+            try:
+                self.current.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self.current.close()
+            self.current = None
+
+    def _read_frame(self, conn, buf):
+        while b"\0" not in buf:
+            data = conn.recv(65536)
+            if not data:
+                raise EOFError
+            buf += data
+        head, buf = buf.split(b"\0", 1)
+        length = int(head)
+        while len(buf) < length:
+            data = conn.recv(65536)
+            if not data:
+                raise EOFError
+            buf += data
+        return bridge.decode_payload(buf[:length]), buf[length:]
+
+    def _serve(self, conn):
+        buf = b""
+        try:
+            while True:
+                fields, buf = self._read_frame(conn, buf)
+                kind = fields[0]
+                if kind == "0":
+                    conn.sendall(bridge.encode_frame([1, "PTMP"]))
+                elif kind == "2":
+                    conn.sendall(bridge.encode_frame([3, "challenge"]))
+                elif kind == "4":
+                    conn.sendall(bridge.encode_frame(
+                        [5, "true" if self.auth_ok else "false"]))
+                elif kind == "100":
+                    mid = fields[1]
+                    if "getName" in fields:
+                        value = "Router0"
+                    elif "getPrompt" in fields:
+                        value = "Router#"
+                    elif "getObjectUuid" in fields:
+                        value = "uuid-1"
+                    elif "enterCommand" in fields:
+                        command = fields[fields.index("enterCommand") + 2]
+                        self.commands.append(command)
+                        value = ""
+                    else:
+                        value = ""
+                    conn.sendall(bridge.encode_frame([102, mid, value]))
+                    if "enterCommand" in fields:
+                        conn.sendall(bridge.encode_frame(
+                            [103, 0, 0, 0, "outputWritten", 0,
+                             f"{command}\nresult:{command}\nRouter#"]))
+        except (EOFError, OSError):
+            pass
+
+
+def recv_until(sock, needle, timeout=10):
+    sock.settimeout(timeout)
+    data = b""
+    while needle.encode() not in data:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    return data.decode("utf-8", errors="replace")
+
+
+class ReconnectTest(unittest.TestCase):
+    def _session(self, pt_port):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        client = socket.create_connection(listener.getsockname(), timeout=10)
+        accepted, _ = listener.accept()
+        listener.close()
+        thread = threading.Thread(
+            target=bridge.handle_client,
+            args=(accepted, 1, "net.chasertty.bridge", "test-key"),
+            kwargs={"pt_port": pt_port, "reconnect_delay": 0.05,
+                    "max_delay": 0.1},
+            daemon=True)
+        thread.start()
+        return client, thread
+
+    def test_reconnect_after_packet_tracer_closes(self):
+        fake = FakePacketTracer()
+        fake.start()
+        client, _ = self._session(fake.port)
+        try:
+            self.assertIn("connected to Router0", recv_until(client, "Router#"))
+            client.sendall(b"show clock\r\n")
+            self.assertIn("result:show clock",
+                          recv_until(client, "result:show clock"))
+            fake.stop()
+            self.assertIn("disconnected",
+                          recv_until(client, "queued"))
+            # Typed while Packet Tracer is closed: queued, not lost.
+            client.sendall(b"show version\r\n")
+            time.sleep(0.3)
+            fake.start()
+            output = recv_until(client, "result:show version")
+            self.assertIn("reconnected to Router0", output)
+            self.assertEqual(fake.commands, ["show clock", "show version"])
+            self.assertEqual(fake.connections, 2)
+        finally:
+            client.close()
+            fake.stop()
+
+    def test_putty_before_packet_tracer_waits_then_connects(self):
+        fake = FakePacketTracer()
+        fake.start()
+        port = fake.port
+        fake.stop()
+        client, _ = self._session(port)
+        try:
+            self.assertIn("Waiting for Packet Tracer",
+                          recv_until(client, "on its own"))
+            fake.start()
+            self.assertIn("connected to Router0", recv_until(client, "Router#"))
+        finally:
+            client.close()
+            fake.stop()
+
+    def test_wrong_key_ends_session_instead_of_retrying(self):
+        fake = FakePacketTracer(auth_ok=False)
+        fake.start()
+        client, thread = self._session(fake.port)
+        try:
+            output = recv_until(client, "authentication failed")
+            self.assertIn("[ChaserTTY error]", output)
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(fake.connections, 1)
+        finally:
+            client.close()
+            fake.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()
