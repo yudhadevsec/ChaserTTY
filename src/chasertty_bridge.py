@@ -11,6 +11,7 @@ generate that file. The config file is gitignored and must never be committed.
 """
 import argparse
 import json
+import re
 import os
 import socket
 import sys
@@ -60,6 +61,108 @@ def decode_payload(payload):
     if parts and parts[-1] == "":
         parts.pop()
     return parts
+
+PROMPT_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:\([^)]*\))?[#>]$")
+
+
+class OutputFilter:
+    """Clean Packet Tracer output for a PuTTY Raw session.
+
+    PuTTY echoes typed characters locally, and Packet Tracer echoes the
+    submitted command again in outputWritten, so commands appeared twice.
+    After --More-- paging the prompt can also be written twice. This filter
+    drops the echoed command line and a repeated prompt that directly
+    follows the same prompt.
+    """
+
+    def __init__(self):
+        self._echo = None      # command whose echo line should be dropped
+        self._pending = ""     # partial text held while matching the echo
+        self._last_prompt = "" # last prompt emitted at the end of output
+        self._awaiting = False # a command was sent since the last prompt
+
+    def expect_echo(self, command):
+        self._echo = command.strip() or None
+        self._pending = ""
+        self._awaiting = True
+
+    def feed(self, text):
+        if self._echo:
+            text = self._pending + text
+            self._pending = ""
+            stripped = text.lstrip("\r\n")
+            # Echo arrives as "command\n", sometimes "promptcommand\n".
+            for sep in ("\r\n", "\n", "\r"):
+                if sep in stripped:
+                    first, rest = stripped.split(sep, 1)
+                    if first.strip() == self._echo or first.strip().endswith(self._echo):
+                        text = rest
+                        self._echo = None
+                    break
+            else:
+                # No full line yet. Hold it if it could still be the echo.
+                if self._echo.startswith(stripped.strip()) or stripped.strip().endswith(self._echo[:len(stripped.strip())]):
+                    self._pending = text
+                    return ""
+                self._echo = None
+            if self._echo and text:
+                # First line was not the echo; keep the text as is.
+                self._echo = None
+        return self._dedupe_prompt(text)
+
+    def _dedupe_prompt(self, text):
+        if not text:
+            return text
+        # Collapse "Router#\n\nRouter#" and "Router#Router#" at line ends.
+        text = re.sub(r"([A-Za-z0-9_.-]+(?:\([^)]*\))?[#>])[ \t]*(?:\r?\n[ \t]*){1,3}\1(?=$|\r|\n)",
+                      r"\1", text)
+        stripped = text.strip()
+        if PROMPT_RE.match(stripped):
+            if stripped == self._last_prompt and not self._awaiting:
+                return ""
+            self._last_prompt = stripped
+            self._awaiting = False
+            return text
+        if not stripped:
+            return text
+        tail = text.rstrip("\r\n").rsplit("\n", 1)[-1].strip()
+        if PROMPT_RE.match(tail):
+            self._last_prompt = tail
+            self._awaiting = False
+        return text
+
+
+def parse_input(buf, data):
+    """Split PuTTY input into actions.
+
+    Returns (remaining_buf, actions) where actions are ("command", text),
+    ("ctrl_c", "") or ("ctrl_z", ""). Control bytes are handled at once
+    instead of being glued onto the next command line, which used to
+    corrupt the session.
+    """
+    buf += data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    actions = []
+    current = bytearray()
+    # Rebuild from buf so partial lines from earlier reads are kept.
+    for byte in buf:
+        if byte == 0x03:  # Ctrl+C: discard the partial line
+            current.clear()
+            actions.append(("ctrl_c", ""))
+        elif byte == 0x1A:  # Ctrl+Z
+            current.clear()
+            actions.append(("ctrl_z", ""))
+        elif byte == 0x0A:
+            actions.append(("command", current.decode(ENC, errors="replace").strip("\x00")))
+            current.clear()
+        elif byte in (0x08, 0x7F):  # Backspace / Delete
+            if current:
+                current.pop()
+        elif byte == 0x09:  # Tab: keep, IOS may complete on submit
+            current.append(byte)
+        elif byte >= 0x20:
+            current.append(byte)
+        # Other control bytes are ignored.
+    return bytes(current), actions
 
 
 class PTMP:
@@ -178,9 +281,14 @@ def handle_client(client, device_index, app_id, app_key):
         prompt = pt.call(line + [("getPrompt", [])])[-1]
         line_uuid = pt.call(line + [("getObjectUuid", [])])[-1]
 
+        out_filter = OutputFilter()
+
         def forward(text):
+            cleaned = out_filter.feed(text)
+            if not cleaned:
+                return
             try:
-                client.sendall(text.replace("\r\n", "\n").replace("\n", "\r\n").encode(ENC))
+                client.sendall(cleaned.replace("\r\n", "\n").replace("\n", "\r\n").encode(ENC))
             except OSError:
                 pass
 
@@ -196,12 +304,22 @@ def handle_client(client, device_index, app_id, app_key):
             data = client.recv(4096)
             if not data:
                 break
-            buf += data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-            while b"\n" in buf:
-                raw, buf = buf.split(b"\n", 1)
-                command = raw.decode(ENC, errors="replace").strip("\x00")
-                # Type code 8 (string) is required; 9 (QString) is rejected.
-                pt.call(line + [("enterCommand", [(8, command)])])
+            buf, actions = parse_input(buf, data)
+            for kind, command in actions:
+                if kind == "command":
+                    out_filter.expect_echo(command)
+                    # Type code 8 (string) is required; 9 (QString) is rejected.
+                    pt.call(line + [("enterCommand", [(8, command)])])
+                elif kind in ("ctrl_c", "ctrl_z"):
+                    # enterChar(byte, SpecialChar): byte type code 1, enum
+                    # type code 4. Verified against Packet Tracer 9.0.1.
+                    code = 3 if kind == "ctrl_c" else 26
+                    out_filter.expect_echo("")
+                    try:
+                        pt.call(line + [("enterChar", [(1, code), (4, 0)])])
+                    except Exception:
+                        fallback = "" if kind == "ctrl_c" else "end"
+                        pt.call(line + [("enterCommand", [(8, fallback)])])
     except Exception as exc:  # noqa: BLE001
         try:
             client.sendall(f"\r\n[ChaserTTY error] {exc}\r\n".encode())

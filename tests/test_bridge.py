@@ -64,3 +64,56 @@ class ConfigTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OutputFilterTest(unittest.TestCase):
+    def test_echo_line_dropped(self):
+        f = bridge.OutputFilter()
+        f.expect_echo("show clock")
+        self.assertEqual(f.feed("show clock\n*0:57:45 UTC\nRouter#"),
+                         "*0:57:45 UTC\nRouter#")
+
+    def test_echo_with_prompt_dropped(self):
+        f = bridge.OutputFilter()
+        f.expect_echo("conf t")
+        self.assertEqual(f.feed("Router#conf t\nEnter configuration commands"),
+                         "Enter configuration commands")
+
+    def test_non_echo_first_line_kept(self):
+        f = bridge.OutputFilter()
+        f.expect_echo("show clock")
+        self.assertEqual(f.feed("Translating\nRouter#"), "Translating\nRouter#")
+
+    def test_duplicate_prompt_after_more_collapsed(self):
+        f = bridge.OutputFilter()
+        self.assertEqual(f.feed("output\nRouter#\n\nRouter#"), "output\nRouter#")
+
+    def test_repeated_prompt_chunk_dropped(self):
+        f = bridge.OutputFilter()
+        self.assertEqual(f.feed("done\nRouter#"), "done\nRouter#")
+        self.assertEqual(f.feed("\nRouter#"), "")
+
+
+class ParseInputTest(unittest.TestCase):
+    def test_command_line(self):
+        buf, actions = bridge.parse_input(b"", b"show clock\r\n")
+        self.assertEqual(buf, b"")
+        self.assertEqual(actions, [("command", "show clock")])
+
+    def test_ctrl_c_discards_partial_line(self):
+        buf, actions = bridge.parse_input(b"", b"show ver\x03show clock\n")
+        self.assertEqual(actions, [("ctrl_c", ""), ("command", "show clock")])
+
+    def test_ctrl_z_action(self):
+        buf, actions = bridge.parse_input(b"", b"\x1a")
+        self.assertEqual(actions, [("ctrl_z", "")])
+
+    def test_backspace_edits_line(self):
+        buf, actions = bridge.parse_input(b"", b"show clok\x7fk\n")
+        self.assertEqual(actions, [("command", "show clok")])
+
+    def test_partial_line_kept(self):
+        buf, actions = bridge.parse_input(b"", b"show ")
+        self.assertEqual(buf, b"show ")
+        buf, actions = bridge.parse_input(buf, b"clock\n")
+        self.assertEqual(actions, [("command", "show clock")])

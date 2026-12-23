@@ -29,28 +29,22 @@ API, sends each line you type with `enterCommand`, and streams the
 
 ## Setup
 
-1. Generate your local key and ExApp definition:
+1. Run the setup script once, or double-click `setup.bat`:
 
    ```bat
    python tools\setup.py
    ```
 
-   This writes `config.local.json` and `extensions\chasertty.xml` with the same
-   freshly generated key. Both files are gitignored. Never commit them.
+   It generates your local key, writes `config.local.json` and
+   `extensions\chasertty.xml`, finds Packet Tracer's `meta.exe`, builds
+   `extensions\chasertty.pta`, and prints the registration steps. The
+   generated files are gitignored. Never commit them.
 
-2. Build the ExApp package with Packet Tracer's `meta.exe`:
-
-   ```bat
-   "C:\Program Files\Cisco Packet Tracer 9.0.1\meta.exe" -o extensions\chasertty.pta extensions\chasertty.xml
-   ```
-
-   Adjust the path if Packet Tracer is installed elsewhere.
-
-3. Register the ExApp in Packet Tracer: Extensions, IPC, Configure Apps, Add,
+2. Register the ExApp in Packet Tracer: Extensions, IPC, Configure Apps, Add,
    then choose `extensions\chasertty.pta`. Keep the privileges it asks for:
    IPC, GET_NETWORK_INFO, MISC_GUI, CHANGE_NETWORK_INFO.
 
-4. Open your topology in Packet Tracer and leave it open.
+3. Open your topology in Packet Tracer and leave it open.
 
 ## Usage
 
@@ -77,11 +71,11 @@ lab, index 0 was a power distribution device and index 1 was Router0.
 This is an MVP. Known limits:
 
 - One device at a time, chosen by index. There is no device picker yet.
-- Commands are sent line by line. Tab completion, arrow-key history, and
-  control keys do not behave like a raw console yet.
-- The prompt can appear twice after `--More--` paging, and typed commands can
-  echo twice.
-- Setup is manual. There is no installer yet.
+- Commands are sent line by line. Tab completion and arrow-key history do
+  not behave like a raw console yet. Ctrl+C and Ctrl+Z are forwarded to the
+  device.
+- There is no installer yet. Setup is one script plus one ExApp registration
+  in Packet Tracer.
 - The bridge listens on `127.0.0.1` only, but any local program can connect
   without a password. Use it on your own machine.
 - Tested on Packet Tracer 9.0.1 on Windows with a router. Switches, PC command
