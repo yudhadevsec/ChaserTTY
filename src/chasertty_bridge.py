@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 
-__version__ = "0.1.3"
+__version__ = "0.2.0"
 
 PT_HOST, PT_PORT = "127.0.0.1", 39000
 ENC = "utf-8"
@@ -651,10 +651,48 @@ def device_line(index):
     return [("network", []), ("getDeviceAt", [(4, index)]), ("getCommandLine", [])]
 
 
+def list_devices(pt):
+    """Devices with an IOS CLI, as dicts with index, name, model, prompt.
+
+    Proven on Packet Tracer 9.0.1: network.getDeviceCount, then per
+    index getName, getModel, and getCommandLine().getPrompt(). A power
+    distribution device has no command line and the prompt call errors,
+    so it is skipped. A PC prompt such as C:\\> is not IOS, PC command
+    prompts are out of scope for now and are skipped too. An empty
+    prompt is kept: a logged-out console at Press RETURN has none.
+    """
+    count = int(pt.call([("network", []), ("getDeviceCount", [])])[-1])
+    devices = []
+    for index in range(count):
+        base = [("network", []), ("getDeviceAt", [(4, index)])]
+        try:
+            name = pt.call(base + [("getName", [])])[-1]
+            prompt = pt.call(base + [("getCommandLine", []),
+                                     ("getPrompt", [])])[-1]
+        except Exception:  # noqa: BLE001 - no CLI on this device
+            continue
+        if prompt and not PROMPT_RE.match(prompt.strip()):
+            continue
+        try:
+            model = pt.call(base + [("getModel", [])])[-1]
+        except Exception:  # noqa: BLE001
+            model = ""
+        devices.append({"index": index, "name": name, "model": model,
+                        "prompt": prompt})
+    return devices
+
+
+def format_menu(devices):
+    lines = ["Devices with a CLI:"]
+    for number, device in enumerate(devices, 1):
+        model = f" ({device['model']})" if device["model"] else ""
+        lines.append(f"  {number}. {device['name']}{model}")
+    lines.append("Select device (number, Enter): ")
+    return "\r\n".join(lines)
+
+
 def _open_device(pt, device_index):
-    """Authenticate, subscribe to output, return (name, prompt, line)."""
-    pt.connect()
-    pt.start_reader()
+    """Subscribe to output, return (name, prompt, line). Already connected."""
     line = device_line(device_index)
     name = pt.call([("network", []), ("getDeviceAt", [(4, device_index)]),
                     ("getName", [])])[-1]
@@ -666,7 +704,8 @@ def _open_device(pt, device_index):
     return name, prompt, line
 
 
-def handle_client(client, device_index, app_id, app_key,
+def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
+                  app_key="",
                   pt_host=PT_HOST, pt_port=PT_PORT,
                   reconnect_delay=1.0, max_delay=5.0,
                   error_hold=120.0):
@@ -754,6 +793,15 @@ def handle_client(client, device_index, app_id, app_key,
 
     pt = None
     line = None
+    # device_index None is menu mode: list devices, let the user pick,
+    # Ctrl+] returns to the menu mid-session. A fixed index keeps the
+    # old direct behavior, reconnecting to that device.
+    menu_mode = device_index is None
+    selected = device_index
+    selected_name = ""
+    menu_devices = []
+    menu_input = ""
+    histories = {}
     out_filter = OutputFilter()
     delay = reconnect_delay
     ever_connected = False
@@ -762,6 +810,8 @@ def handle_client(client, device_index, app_id, app_key,
     retry_at = 0.0
 
     def forward(text):
+        if line is None:
+            return  # menu is showing, device output is not ours
         if capture["active"]:
             capture["buf"] += text
             capture["last"] = time.monotonic()
@@ -886,7 +936,88 @@ def handle_client(client, device_index, app_id, app_key,
                     out_filter.expect_echo("")
                     enter_char(26)
 
+    def show_menu():
+        safe_send(format_menu(menu_devices))
+
+    def open_selected(index, verb="connected to"):
+        """Open device index on the current PT connection. True on success."""
+        nonlocal line, selected, selected_name
+        try:
+            name, prompt, new_line = _open_device(pt, index)
+        except Exception as exc:  # noqa: BLE001
+            safe_send(f"\r\n[ChaserTTY] Could not open device: {exc}\r\n")
+            return False
+        if selected_name:
+            histories[selected_name] = editor.history
+        selected, selected_name, line = index, name, new_line
+        editor.history = histories.get(name, [])
+        editor.line = ""
+        editor.pos = 0
+        out_filter.prompt = prompt
+        out_filter._last_prompt = prompt
+        editor.prompt = prompt
+        safe_send(f"ChaserTTY {__version__} {verb} {name} "
+                  "(Packet Tracer IPC)\r\n")
+        if menu_mode:
+            safe_send("Ctrl+] returns to the device menu.\r\n")
+        if prompt:
+            safe_send(prompt)
+        log(f"{verb} {name}")
+        return True
+
+    def back_to_menu():
+        nonlocal pt, line, selected, selected_name, menu_input
+        if selected_name:
+            histories[selected_name] = editor.history
+        pending.clear()
+        editor.line = ""
+        editor.pos = 0
+        menu_input = ""
+        selected = None
+        selected_name = ""
+        line = None
+        if pt is not None:
+            pt.close()  # drops the output subscription with it
+            pt = None
+        safe_send("\r\n")
+
+    def process_menu_input(data):
+        nonlocal menu_input, menu_devices
+        for byte in data:
+            if byte in (13, 10):
+                safe_send("\r\n")
+                choice = menu_input.strip()
+                menu_input = ""
+                if choice.isdigit() and \
+                        1 <= int(choice) <= len(menu_devices):
+                    device = menu_devices[int(choice) - 1]
+                    if open_selected(device["index"]):
+                        return
+                    try:
+                        menu_devices = list_devices(pt)
+                    except Exception:  # noqa: BLE001
+                        menu_devices = []
+                elif choice:
+                    safe_send("[ChaserTTY] Type a number from the "
+                              "list.\r\n")
+                show_menu()
+                return
+            if byte in (8, 127):
+                if menu_input:
+                    menu_input = menu_input[:-1]
+                    safe_send("\x08 \x08")
+            elif 32 <= byte <= 126:
+                menu_input += chr(byte)
+                safe_send(chr(byte))
+
     def process_input(data):
+        if line is None:
+            if pt is not None:
+                process_menu_input(data)
+            return
+        if menu_mode and b"\x1d" in data and not out_filter.pager_active:
+            back_to_menu()
+            return
         if pt is not None and out_filter.pager_active:
             # The pager owns the keyboard: Space pages, Enter shows one
             # more line, q quits, Ctrl+C interrupts. Rest is ignored,
@@ -905,7 +1036,8 @@ def handle_client(client, device_index, app_id, app_key,
 
     def flush_pending():
         nonlocal wake_echo
-        while pending and pt is not None and not out_filter.pager_active:
+        while pending and pt is not None and line is not None \
+                and not out_filter.pager_active:
             if out_filter.waiting_return:
                 # Logged out at Press RETURN. Only a key press wakes
                 # the console, enterCommand does nothing there. An
@@ -946,8 +1078,21 @@ def handle_client(client, device_index, app_id, app_key,
                                      port=pt_port)
                     # Set before subscribing so no output is lost.
                     candidate.on_output = forward
-                    name, prompt, line = _open_device(candidate,
-                                                      device_index)
+                    candidate.connect()
+                    candidate.start_reader()
+                    devices = None
+                    if selected is None or (menu_mode and selected_name):
+                        devices = list_devices(candidate)
+                        if selected is not None and not any(
+                                d["index"] == selected and
+                                d["name"] == selected_name
+                                for d in devices):
+                            # Topology changed while disconnected.
+                            selected = None
+                            selected_name = ""
+                        if selected is None and not devices:
+                            raise RuntimeError(
+                                "no device with a CLI in the topology yet")
                 except AuthError as exc:
                     end_reason = f"authentication failed: {exc}"
                     hold_error(str(exc))
@@ -979,21 +1124,27 @@ def handle_client(client, device_index, app_id, app_key,
                     delay = reconnect_delay
                     waiting_announced = False
                     last_wait_reason = ""
-                    out_filter.prompt = prompt
-                    out_filter._last_prompt = prompt
-                    editor.prompt = prompt
-                    verb = "reconnected to" if ever_connected \
-                        else "connected to"
-                    if not safe_send(f"ChaserTTY {__version__} {verb} "
-                                     f"{name} (Packet Tracer IPC)\r\n"):
-                        end_reason = "PuTTY disconnected before the banner"
-                        return
-                    if prompt:
-                        safe_send(prompt)
-                        if editor.line:
-                            safe_send(editor.line)
-                    ever_connected = True
-                    log(f"{verb} {name}")
+                    if selected is None:
+                        menu_devices = devices
+                        menu_input = ""
+                        ever_connected = True
+                        safe_send(f"ChaserTTY {__version__} connected "
+                                  "to Packet Tracer\r\n")
+                        show_menu()
+                    else:
+                        verb = "reconnected to" if ever_connected \
+                            else "connected to"
+                        if open_selected(selected, verb):
+                            ever_connected = True
+                            if editor.line:
+                                safe_send(editor.line)
+                        else:
+                            pt.close()
+                            pt = None
+                            if menu_mode:
+                                selected = None
+                                selected_name = ""
+                            retry_at = time.monotonic() + delay
             try:
                 data = incoming.get(timeout=0.1)
             except queue.Empty:
@@ -1034,8 +1185,9 @@ def handle_client(client, device_index, app_id, app_key,
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="ChaserTTY Packet Tracer PuTTY bridge")
-    parser.add_argument("--device-index", type=int, default=1,
-                        help="device index in the topology (Router0 is 1 in the test lab)")
+    parser.add_argument("--device-index", type=int, default=None,
+                        help="skip the device menu and open this topology "
+                             "index directly (fallback if listing fails)")
     parser.add_argument("--port", type=int, default=2323)
     parser.add_argument("--version", action="version",
                         version=f"ChaserTTY {__version__}")
@@ -1048,6 +1200,22 @@ def main(argv=None):
                  "Run: python tools/setup.py --force")
     if not app_key:
         sys.exit("[ChaserTTY] No APP_KEY found. Run: python tools/setup.py")
+    if args.device_index is None:
+        # Fallback: "device_index" in config.local.json skips the menu.
+        here = os.path.dirname(os.path.abspath(__file__))
+        for path in (os.environ.get("CHASERTTY_CONFIG", ""),
+                     os.path.join(os.path.dirname(here),
+                                  "config.local.json"),
+                     os.path.join(os.getcwd(), "config.local.json")):
+            if path and os.path.isfile(path):
+                try:
+                    with open(path, encoding=ENC) as fh:
+                        value = json.load(fh).get("device_index")
+                    if isinstance(value, int):
+                        args.device_index = value
+                except (OSError, ValueError):
+                    pass
+                break
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1059,7 +1227,9 @@ def main(argv=None):
                  "holds the port with its old key. Close it first, then "
                  "run start_chasertty.bat from the same folder as setup.")
     server.listen(5)
-    print(f"[ChaserTTY] listening on 127.0.0.1:{args.port} -> device index {args.device_index}",
+    target = (f"device index {args.device_index}"
+              if args.device_index is not None else "device menu")
+    print(f"[ChaserTTY] listening on 127.0.0.1:{args.port} -> {target}",
           flush=True)
     print("[ChaserTTY] PuTTY: Raw, 127.0.0.1, port "
           f"{args.port}. Local echo Force off, local line editing "
