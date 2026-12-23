@@ -304,9 +304,15 @@ class PTMP:
         self._send([4, self.app_id, self.app_key, ""])
         status = self._frame()
         if len(status) < 2 or status[1].lower() != "true":
-            raise AuthError("PTMP authentication failed. Check that the "
-                               "APP_KEY in config.local.json matches the key "
-                               "in the registered ExApp.")
+            raise AuthError("PTMP authentication failed. The registered "
+                               "ExApp key does not match config.local.json. "
+                               "Remove the old ExApp in Packet Tracer "
+                               "(Extensions, IPC, Configure Apps), register "
+                               "extensions/chasertty.pta from this same "
+                               "folder, then reconnect. If you just ran "
+                               "setup in a new folder, close any old bridge "
+                               "window first, it still holds the port with "
+                               "the old key.")
 
     def call(self, chain):
         """chain: list of (method, [(type_code, value), ...]). Returns value fields."""
@@ -359,7 +365,8 @@ def _open_device(pt, device_index, out_filter):
 
 def handle_client(client, device_index, app_id, app_key,
                   pt_host=PT_HOST, pt_port=PT_PORT,
-                  reconnect_delay=1.0, max_delay=5.0):
+                  reconnect_delay=1.0, max_delay=5.0,
+                  error_hold=120.0):
     """Serve one PuTTY session, reconnecting to Packet Tracer as needed.
 
     Closing Packet Tracer, or connecting PuTTY before it is open, no
@@ -369,15 +376,56 @@ def handle_client(client, device_index, app_id, app_key,
     sent after reconnect, in order. A command that was being sent when
     the connection dropped is not resent, so a config command can never
     run twice. A wrong APP_KEY is reported and the session ends, since
-    retrying cannot fix it.
+    retrying cannot fix it. A fatal error stays on screen until Enter
+    is pressed, because PuTTY closes its window on a clean exit and
+    the message would never be read. Every session end is logged with
+    its reason.
     """
     actions = queue.Queue(maxsize=200)
     client_dead = threading.Event()
     send_lock = threading.Lock()
+    end_reason = "PuTTY disconnected"
+
+    def log(message):
+        print(f"[ChaserTTY] {message}", flush=True)
 
     def send_client(text):
         with send_lock:
             client.sendall(text.encode(ENC))
+
+    def safe_send(text):
+        """Send to PuTTY, log instead of raising when it is already gone."""
+        try:
+            send_client(text)
+            return True
+        except OSError as exc:
+            log(f"could not send to PuTTY: {exc}")
+            client_dead.set()
+            return False
+
+    def hold_error(message):
+        """Show a fatal error and keep the session open until Enter.
+
+        Closing at once hides the message: PuTTY exits cleanly and its
+        window closes before the text can be read.
+        """
+        log(f"client error: {message}")
+        if not safe_send(f"\r\n[ChaserTTY error] {message}\r\n"
+                         "Press Enter to close this session.\r\n"):
+            return
+        deadline = time.monotonic() + error_hold
+        while not client_dead.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            try:
+                action = actions.get(timeout=min(remaining, 0.25))
+            except queue.Empty:
+                continue
+            if action is None:
+                return
+            if action[0] == "command":
+                return
 
     def read_client():
         buf = b""
@@ -425,6 +473,7 @@ def handle_client(client, device_index, app_id, app_key,
     delay = reconnect_delay
     ever_connected = False
     waiting_announced = False
+    last_wait_reason = ""
     try:
         while not client_dead.is_set():
             out_filter = OutputFilter()
@@ -436,7 +485,8 @@ def handle_client(client, device_index, app_id, app_key,
                 try:
                     send_client(cleaned.replace("\r\n", "\n")
                                 .replace("\n", "\r\n"))
-                except OSError:
+                except OSError as exc:
+                    log(f"could not send output to PuTTY: {exc}")
                     client_dead.set()
 
             try:
@@ -445,39 +495,47 @@ def handle_client(client, device_index, app_id, app_key,
                 pt.on_output = forward
                 name, prompt, line = _open_device(pt, device_index, out_filter)
             except AuthError as exc:
-                send_client(f"\r\n[ChaserTTY error] {exc}\r\n")
-                print(f"[ChaserTTY] client error: {exc}", flush=True)
+                end_reason = f"authentication failed: {exc}"
+                hold_error(str(exc))
                 return
             except Exception as exc:  # noqa: BLE001
                 if pt is not None:
                     pt.close()
                     pt = None
+                if str(exc) != last_wait_reason:
+                    # Log every new reason, not only the first one, so a
+                    # session that never connects still says why.
+                    log(f"waiting for Packet Tracer: {exc}")
+                    last_wait_reason = str(exc)
                 if not waiting_announced:
                     if ever_connected:
-                        send_client("\r\n[ChaserTTY] Packet Tracer disconnected. "
-                                    "Waiting to reconnect. Commands you type "
-                                    "now are queued.\r\n")
+                        safe_send("\r\n[ChaserTTY] Packet Tracer disconnected. "
+                                  "Waiting to reconnect. Commands you type "
+                                  "now are queued.\r\n")
                     else:
-                        send_client("[ChaserTTY] Waiting for Packet Tracer. "
-                                    "Open Packet Tracer and your topology, "
-                                    "this session connects on its own.\r\n")
-                    print(f"[ChaserTTY] waiting for Packet Tracer: {exc}",
-                          flush=True)
+                        safe_send("[ChaserTTY] Waiting for Packet Tracer. "
+                                  "Open Packet Tracer and your topology, "
+                                  "this session connects on its own.\r\n")
                     waiting_announced = True
                 if not wait_retry(delay):
+                    end_reason = ("PuTTY disconnected while waiting "
+                                  "for Packet Tracer")
                     return
                 delay = min(delay * 2, max_delay)
                 continue
 
             delay = reconnect_delay
             waiting_announced = False
+            last_wait_reason = ""
             verb = "reconnected to" if ever_connected else "connected to"
-            send_client(f"ChaserTTY {__version__} {verb} {name} "
-                        "(Packet Tracer IPC)\r\n")
+            if not safe_send(f"ChaserTTY {__version__} {verb} {name} "
+                             "(Packet Tracer IPC)\r\n"):
+                end_reason = "PuTTY disconnected before the banner"
+                return
             if prompt:
-                send_client(prompt)
+                safe_send(prompt)
             ever_connected = True
-            print(f"[ChaserTTY] {verb} {name}", flush=True)
+            log(f"{verb} {name}")
 
             while not client_dead.is_set() and not pt.closed.is_set():
                 action = next_action(0.25)
@@ -511,20 +569,31 @@ def handle_client(client, device_index, app_id, app_key,
                             fallback = "" if kind == "ctrl_c" else "end"
                             pt.call(line + [("enterCommand", [(8, fallback)])])
                 except Exception as exc:  # noqa: BLE001
-                    print(f"[ChaserTTY] connection lost: {exc}", flush=True)
+                    log(f"connection lost: {exc}")
                     break
             if pt is not None:
+                if pt.closed.is_set() and not client_dead.is_set():
+                    log("Packet Tracer closed the IPC connection, "
+                        "waiting to reconnect")
                 pt.close()
                 pt = None
-    except OSError:
-        pass
+    except Exception as exc:  # noqa: BLE001
+        end_reason = f"unexpected error: {exc}"
+        hold_error(f"Unexpected bridge error: {exc}")
     finally:
         if pt is not None:
             pt.close()
+        # Shutdown before close: a plain close can leave the reader
+        # thread blocked in recv and PuTTY never sees the session end.
+        try:
+            client.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         try:
             client.close()
         except OSError:
             pass
+        log(f"session ended: {end_reason}")
 
 
 def main(argv=None):
@@ -550,7 +619,9 @@ def main(argv=None):
         server.bind(("127.0.0.1", args.port))
     except OSError as exc:
         sys.exit(f"[ChaserTTY] Cannot listen on 127.0.0.1:{args.port}: {exc}. "
-                 "Is the bridge already running?")
+                 "An older bridge window is probably still running and "
+                 "holds the port with its old key. Close it first, then "
+                 "run start_chasertty.bat from the same folder as setup.")
     server.listen(5)
     print(f"[ChaserTTY] listening on 127.0.0.1:{args.port} -> device index {args.device_index}",
           flush=True)

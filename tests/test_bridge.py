@@ -3,6 +3,8 @@
 They cover the PTMP frame codec and the IPC call field layout, which are the
 parts that broke during development (frame lengths, NUL fields, type codes).
 """
+import contextlib
+import io
 import os
 import socket
 import sys
@@ -382,14 +384,43 @@ class ReconnectTest(unittest.TestCase):
         fake.start()
         client, thread = self._session(fake.port)
         try:
-            output = recv_until(client, "authentication failed")
+            output = recv_until(client, "Press Enter")
             self.assertIn("[ChaserTTY error]", output)
+            self.assertIn("authentication failed", output)
+            self.assertIn("Remove the old ExApp", output)
+            # The error stays on screen until Enter. Closing at once
+            # lets PuTTY close its window before the text is read.
+            self.assertTrue(thread.is_alive())
+            client.sendall(b"\r\n")
             thread.join(timeout=5)
             self.assertFalse(thread.is_alive())
             self.assertEqual(fake.connections, 1)
+            # The client sees a real end of session, not a hang.
+            client.settimeout(5)
+            self.assertEqual(client.recv(4096), b"")
         finally:
             client.close()
             fake.stop()
+
+    def test_session_end_reason_is_logged(self):
+        fake = FakePacketTracer()
+        fake.start()
+        port = fake.port
+        fake.stop()
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            client, thread = self._session(port)
+            try:
+                self.assertIn("Waiting for Packet Tracer",
+                              recv_until(client, "on its own"))
+                client.close()
+                thread.join(timeout=5)
+            finally:
+                client.close()
+                fake.stop()
+        self.assertFalse(thread.is_alive())
+        self.assertIn("session ended: PuTTY disconnected while waiting",
+                      log.getvalue())
 
 
 if __name__ == "__main__":

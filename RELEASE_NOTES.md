@@ -13,8 +13,10 @@ reconnect and pager fixes before the v0.2.0 device picker work.
 - Connecting PuTTY before Packet Tracer is open no longer hangs. PuTTY
   shows a waiting message and connects once Packet Tracer and the topology
   are open.
-- A wrong APP_KEY is reported in PuTTY and the session ends, instead of
-  retrying forever.
+- A wrong APP_KEY is reported in PuTTY and stays on screen until Enter
+  is pressed, instead of retrying forever or closing before the message
+  can be read. Every session end is logged in the bridge window with
+  its reason.
 - The --More-- pager works from PuTTY. Space on an empty line is forwarded
   at once, before it was held until Enter and the page never advanced.
 - Pager cleanup is stronger. A marker split over two output chunks, a
@@ -27,9 +29,10 @@ reconnect and pager fixes before the v0.2.0 device picker work.
 
 ## Tested
 
-- 34 unit tests pass without Packet Tracer, including reconnect tests
+- 35 unit tests pass without Packet Tracer, including reconnect tests
   against a fake PTMP server: Packet Tracer closes and returns, PuTTY
-  connects before Packet Tracer, and a wrong key ends the session.
+  connects before Packet Tracer, a wrong key stays on screen until
+  Enter, and the session end reason is logged.
 - Live on Windows with Cisco Packet Tracer 9.0.1 and Router0, on a test
   port so the running session was not disturbed: show version paged with
   two Space presses and the help listing with one, no pager leftovers, and
