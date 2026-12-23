@@ -1,0 +1,15 @@
+# Local secrets and generated ExApp files. Never commit these.
+config.local.json
+extensions/chasertty.xml
+extensions/chasertty.pta
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

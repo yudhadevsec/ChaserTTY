@@ -1,0 +1,24 @@
+<?xml version='1.0' encoding='utf-8'?>
+<!-- Example only. Run tools/setup.py to generate extensions/chasertty.xml
+     with your own local key. Never commit the generated file. -->
+<PT_APP_META>
+  <PT_VERSION>8.2</PT_VERSION>
+  <IPC_VERSION>1.0</IPC_VERSION>
+  <NAME>ChaserTTY</NAME>
+  <VERSION>0.1</VERSION>
+  <ID>net.chasertty.bridge</ID>
+  <DESCRIPTION>PuTTY bridge for Cisco Packet Tracer CLI.</DESCRIPTION>
+  <AUTHOR>ChaserTTY Project</AUTHOR>
+  <CONTACT>local</CONTACT>
+  <EXECUTABLE_PATH>python.exe</EXECUTABLE_PATH>
+  <key>REPLACE_WITH_YOUR_LOCAL_KEY</key>
+  <SECURITY_SETTINGS>
+    <PRIVILEGE>IPC</PRIVILEGE>
+    <PRIVILEGE>GET_NETWORK_INFO</PRIVILEGE>
+    <PRIVILEGE>MISC_GUI</PRIVILEGE>
+    <PRIVILEGE>CHANGE_NETWORK_INFO</PRIVILEGE>
+  </SECURITY_SETTINGS>
+  <LOADING>ON_DEMAND</LOADING>
+  <SAVING>NEVER</SAVING>
+  <INSTANCES>1</INSTANCES>
+</PT_APP_META>

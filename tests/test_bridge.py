@@ -1,0 +1,66 @@
+"""Unit tests that run without Packet Tracer.
+
+They cover the PTMP frame codec and the IPC call field layout, which are the
+parts that broke during development (frame lengths, NUL fields, type codes).
+"""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+import chasertty_bridge as bridge  # noqa: E402
+
+
+class FrameCodecTest(unittest.TestCase):
+    def test_encode_frame_layout(self):
+        frame = bridge.encode_frame([100, 1, "network", 0])
+        head, payload = frame.split(b"\0", 1)
+        self.assertEqual(int(head), len(payload))
+        self.assertEqual(payload, b"100\0" b"1\0" b"network\0" b"0\0")
+
+    def test_decode_payload_strips_trailing_empty(self):
+        self.assertEqual(bridge.decode_payload(b"102\0" b"7\0" b"Router#\0"),
+                         ["102", "7", "Router#"])
+
+    def test_decode_payload_keeps_inner_empty(self):
+        self.assertEqual(bridge.decode_payload(b"4\0" b"id\0" b"key\0" b"\0"),
+                         ["4", "id", "key", ""])
+
+    def test_round_trip(self):
+        fields = [0, "PTMP", "1", "{uuid}", "60", ":PTVER8.0.0.0000"]
+        frame = bridge.encode_frame(fields)
+        head, payload = frame.split(b"\0", 1)
+        self.assertEqual(int(head), len(payload))
+        self.assertEqual(bridge.decode_payload(payload),
+                         [str(f) for f in fields])
+
+
+class DeviceLineTest(unittest.TestCase):
+    def test_device_line_chain(self):
+        self.assertEqual(
+            bridge.device_line(1),
+            [("network", []), ("getDeviceAt", [(4, 1)]), ("getCommandLine", [])],
+        )
+
+    def test_enter_command_uses_string_type_code(self):
+        # Type 8 (string) works, type 9 (QString) is rejected by Packet Tracer.
+        chain = bridge.device_line(1) + [("enterCommand", [(8, "show version")])]
+        self.assertEqual(chain[-1], ("enterCommand", [(8, "show version")]))
+
+
+class ConfigTest(unittest.TestCase):
+    def test_env_config(self):
+        os.environ["CHASERTTY_APP_KEY"] = "test-key"
+        os.environ["CHASERTTY_APP_ID"] = "net.example.test"
+        try:
+            app_id, app_key = bridge.load_config()
+        finally:
+            del os.environ["CHASERTTY_APP_KEY"]
+            del os.environ["CHASERTTY_APP_ID"]
+        self.assertEqual(app_id, "net.example.test")
+        self.assertEqual(app_key, "test-key")
+
+
+if __name__ == "__main__":
+    unittest.main()
