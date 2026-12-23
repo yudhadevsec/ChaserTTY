@@ -90,35 +90,159 @@ class OutputFilterTest(unittest.TestCase):
         f = bridge.OutputFilter()
         self.assertEqual(f.feed("output\nRouter#\n\nRouter#"), "output\nRouter#")
 
+    def test_prompt_before_syslog_redrawn(self):
+        f = bridge.OutputFilter()
+        f.expect_echo("")
+        out = f.feed("^Z\nRouter#\n%SYS-5-CONFIG_I: Configured\n")
+        self.assertTrue(out.endswith("Router#"))
+        self.assertEqual(f.prompt, "Router#")
+        self.assertFalse(f.busy)
+
     def test_repeated_prompt_chunk_dropped(self):
         f = bridge.OutputFilter()
         self.assertEqual(f.feed("done\nRouter#"), "done\nRouter#")
         self.assertEqual(f.feed("\nRouter#"), "")
 
 
-class ParseInputTest(unittest.TestCase):
+class LineEditorTest(unittest.TestCase):
+    def editor(self):
+        editor = bridge.LineEditor()
+        editor.prompt = "Router#"
+        return editor
+
     def test_command_line(self):
-        buf, actions = bridge.parse_input(b"", b"show clock\r\n")
-        self.assertEqual(buf, b"")
-        self.assertEqual(actions, [("command", "show clock")])
+        editor = self.editor()
+        self.assertEqual(editor.feed(b"show clock\r\n")[-1],
+                         ("command", "show clock"))
+        self.assertEqual(editor.line, "")
 
     def test_ctrl_c_discards_partial_line(self):
-        buf, actions = bridge.parse_input(b"", b"show ver\x03show clock\n")
-        self.assertEqual(actions, [("ctrl_c", ""), ("command", "show clock")])
+        editor = self.editor()
+        items = editor.feed(b"show ver\x03show clock\n")
+        self.assertIn(("ctrl_c", ""), items)
+        self.assertEqual(items[-1], ("command", "show clock"))
 
     def test_ctrl_z_action(self):
-        buf, actions = bridge.parse_input(b"", b"\x1a")
-        self.assertEqual(actions, [("ctrl_z", "")])
+        editor = self.editor()
+        self.assertEqual(editor.feed(b"\x1a"), [("ctrl_z", "")])
 
     def test_backspace_edits_line(self):
-        buf, actions = bridge.parse_input(b"", b"show clok\x7fk\n")
-        self.assertEqual(actions, [("command", "show clok")])
+        editor = self.editor()
+        items = editor.feed(b"show clok\x7fk\n")
+        self.assertEqual(items[-1], ("command", "show clok"))
+        self.assertIn(("send", "\x08 \x1b[D"), items)
 
     def test_partial_line_kept(self):
-        buf, actions = bridge.parse_input(b"", b"show ")
-        self.assertEqual(buf, b"show ")
-        buf, actions = bridge.parse_input(buf, b"clock\n")
-        self.assertEqual(actions, [("command", "show clock")])
+        editor = self.editor()
+        editor.feed(b"show ")
+        self.assertEqual(editor.line, "show ")
+        self.assertEqual(editor.feed(b"clock\n")[-1],
+                         ("command", "show clock"))
+
+    def test_arrow_up_down_history(self):
+        editor = self.editor()
+        editor.feed(b"show clock\r")
+        editor.feed(b"show version\r")
+        items = editor.feed(b"\x1b[A")
+        self.assertEqual(editor.line, "show version")
+        self.assertIn("Router#show version", items[0][1])
+        editor.feed(b"\x1b[A")
+        self.assertEqual(editor.line, "show clock")
+        editor.feed(b"\x1b[B")
+        self.assertEqual(editor.line, "show version")
+        editor.feed(b"\x1b[B")
+        self.assertEqual(editor.line, "")
+
+    def test_history_keeps_in_progress_line(self):
+        editor = self.editor()
+        editor.feed(b"show clock\r")
+        editor.feed(b"conf")
+        editor.feed(b"\x1b[A")
+        self.assertEqual(editor.line, "show clock")
+        editor.feed(b"\x1b[B")
+        self.assertEqual(editor.line, "conf")
+
+    def test_ctrl_p_ctrl_n_history(self):
+        editor = self.editor()
+        editor.feed(b"enable\r")
+        editor.feed(b"\x10")
+        self.assertEqual(editor.line, "enable")
+        editor.feed(b"\x0e")
+        self.assertEqual(editor.line, "")
+
+    def test_cursor_editing(self):
+        editor = self.editor()
+        editor.feed(b"show clock")
+        editor.feed(b"\x1b[D\x1b[D")  # left, left
+        self.assertEqual(editor.pos, 8)
+        editor.feed(b"X")
+        self.assertEqual(editor.line, "show cloXck")
+        editor.feed(b"\x01")  # Ctrl+A
+        self.assertEqual(editor.pos, 0)
+        editor.feed(b"\x05")  # Ctrl+E
+        self.assertEqual(editor.pos, len(editor.line))
+        editor.feed(b"\x15")  # Ctrl+U
+        self.assertEqual(editor.line, "")
+
+    def test_delete_key(self):
+        editor = self.editor()
+        editor.feed(b"showx clock")
+        editor.feed(b"\x1b[D" * 7)
+        editor.feed(b"\x1b[3~")
+        self.assertEqual(editor.line, "show clock")
+
+    def test_escape_split_over_reads(self):
+        editor = self.editor()
+        editor.feed(b"enable\r")
+        self.assertEqual(editor.feed(b"\x1b"), [])
+        self.assertEqual(editor.feed(b"["), [])
+        editor.feed(b"A")
+        self.assertEqual(editor.line, "enable")
+
+    def test_tab_and_help_actions(self):
+        editor = self.editor()
+        self.assertEqual(editor.feed(b"sh\t")[-1], ("tab", ""))
+        self.assertEqual(editor.line, "sh")
+        editor.feed(b"\x15")
+        self.assertEqual(editor.feed(b"show ?")[-1], ("help", ""))
+        self.assertEqual(editor.line, "show ")
+
+    def test_apply_completion(self):
+        editor = self.editor()
+        editor.feed(b"sh")
+        items = editor.apply_completion("show ")
+        self.assertEqual(editor.line, "show ")
+        self.assertEqual(editor.pos, 5)
+        self.assertIn("Router#show ", items[0][1])
+
+    def test_apply_completion_keeps_tail(self):
+        editor = self.editor()
+        editor.feed(b"sh clock")
+        editor.feed(b"\x1b[D" * 6)
+        editor.apply_completion("show ")
+        self.assertEqual(editor.line, "show clock")
+
+
+class CompletionParseTest(unittest.TestCase):
+    def test_parse_completion(self):
+        captured = "sh\nRouter>show "
+        self.assertEqual(bridge.parse_completion(captured, "Router>"),
+                         "show ")
+
+    def test_parse_completion_ambiguous_unchanged(self):
+        captured = "show i\nRouter>show i"
+        self.assertEqual(bridge.parse_completion(captured, "Router>"),
+                         "show i")
+
+    def test_parse_help(self):
+        captured = ("show ?\n  clock  Display the system clock\n"
+                    "  ip     IP information\n --More-- "
+                    "\n  version  System version\nRouter>show ")
+        help_text = bridge.parse_help(captured, "Router>", "show ")
+        self.assertIn("clock", help_text)
+        self.assertIn("version", help_text)
+        self.assertNotIn("--More--", help_text)
+        self.assertNotIn("Router>", help_text)
 
 
 class ReleasePackageTest(unittest.TestCase):
@@ -164,17 +288,6 @@ class PagerCleanupTest(unittest.TestCase):
                          "show   Show information\n--More-- ")
 
 
-class PagerSpaceTest(unittest.TestCase):
-    def test_space_on_empty_line_forwarded_at_once(self):
-        buf, actions = bridge.parse_input(b"", b" ")
-        self.assertEqual(buf, b"")
-        self.assertEqual(actions, [("space", "")])
-
-    def test_space_inside_command_kept(self):
-        buf, actions = bridge.parse_input(b"", b"show clock\n")
-        self.assertEqual(actions, [("command", "show clock")])
-
-
 class PagerCleanupExtraTest(unittest.TestCase):
     def test_marker_glued_to_content_dropped(self):
         f = bridge.OutputFilter()
@@ -196,12 +309,58 @@ class PagerCleanupExtraTest(unittest.TestCase):
         f = bridge.OutputFilter()
         self.assertEqual(f.feed("page one\n--More-- "), "page one\n--More-- ")
         self.assertEqual(f.feed("--More-- resume\n"),
-                         "\r        \rresume\n")
+                         "\r\x1b[Kresume\n")
 
     def test_marker_in_banner_text_kept(self):
         f = bridge.OutputFilter()
         self.assertEqual(f.feed("type --More-- to continue\n"),
                          "type --More-- to continue\n")
+
+    def test_real_pager_chunks_leave_no_marker(self):
+        # Chunk sequence captured live from Packet Tracer 9.0.1:
+        # page ends " --More-- ", Space answers a lone "\n", then the
+        # next page. The marker line must be erased, not left behind.
+        f = bridge.OutputFilter()
+        shown = ""
+        shown += f.feed("page one\nhttp://example\n --More-- ")
+        self.assertTrue(f.pager_active)
+        shown += f.feed("\n")
+        shown += f.feed("page two\n --More-- ")
+        shown += f.feed("\n")
+        shown += f.feed("last line\nRouter#")
+        self.assertFalse(f.pager_active)
+        # Simulate the terminal: \r returns to column 0, ESC[K erases
+        # the rest of the line, \n moves down.
+        lines = [""]
+        col = 0
+        i = 0
+        while i < len(shown):
+            char = shown[i]
+            if shown.startswith("\x1b[K", i):
+                lines[-1] = lines[-1][:col]
+                i += 3
+            elif char == "\r":
+                col = 0
+                i += 1
+            elif char == "\n":
+                lines.append("")
+                col = 0
+                i += 1
+            else:
+                line = lines[-1]
+                if col >= len(line):
+                    line += " " * (col - len(line)) + char
+                else:
+                    line = line[:col] + char + line[col + 1:]
+                lines[-1] = line
+                col += 1
+                i += 1
+        screen = "\n".join(lines)
+        self.assertNotIn("--More--", screen)
+        self.assertIn("page one", screen)
+        self.assertIn("page two", screen)
+        self.assertIn("last line", screen)
+        self.assertIn("Router#", screen)
 
 
 class VersionTest(unittest.TestCase):
@@ -218,6 +377,7 @@ class FakePacketTracer:
     def __init__(self, auth_ok=True):
         self.auth_ok = auth_ok
         self.commands = []
+        self.line_text = ""
         self.connections = 0
         self.current = None
         self.listener = None
@@ -276,6 +436,25 @@ class FakePacketTracer:
             buf += data
         return bridge.decode_payload(buf[:length]), buf[length:]
 
+    def _enter_char(self, byte):
+        # Mirrors Packet Tracer: Tab redraws prompt and completed line,
+        # ? prints help then redraws, Ctrl+C clears to a fresh prompt.
+        if byte == 9:
+            completed = {"sh": "show ", "en": "enable "}.get(
+                self.line_text, self.line_text)
+            self.line_text = completed
+            return f"\nRouter#{completed}"
+        if byte == 0x3F:
+            return ("?\n  clock  Display the system clock\n"
+                    f"Router#{self.line_text}")
+        if byte == 3:
+            self.line_text = ""
+            return "\nRouter#"
+        if 0x20 <= byte <= 0x7E:
+            self.line_text += chr(byte)
+            return chr(byte)
+        return ""
+
     def _serve(self, conn):
         buf = b""
         try:
@@ -308,6 +487,12 @@ class FakePacketTracer:
                         conn.sendall(bridge.encode_frame(
                             [103, 0, 0, 0, "outputWritten", 0,
                              f"{command}\nresult:{command}\nRouter#"]))
+                    elif "enterChar" in fields:
+                        byte = int(fields[fields.index("enterChar") + 2])
+                        output = self._enter_char(byte)
+                        if output:
+                            conn.sendall(bridge.encode_frame(
+                                [103, 0, 0, 0, "outputWritten", 0, output]))
         except (EOFError, OSError):
             pass
 
@@ -360,6 +545,37 @@ class ReconnectTest(unittest.TestCase):
             self.assertIn("reconnected to Router0", output)
             self.assertEqual(fake.commands, ["show clock", "show version"])
             self.assertEqual(fake.connections, 2)
+        finally:
+            client.close()
+            fake.stop()
+
+    def test_tab_completion_history_and_help(self):
+        fake = FakePacketTracer()
+        fake.start()
+        client, _ = self._session(fake.port)
+        try:
+            self.assertIn("connected to Router0", recv_until(client, "Router#"))
+            # Tab: bridge asks Packet Tracer, redraws the completed line.
+            client.sendall(b"sh\t")
+            self.assertIn("Router#show ", recv_until(client, "Router#show "))
+            client.sendall(b"clock\r")
+            self.assertIn("result:show clock",
+                          recv_until(client, "result:show clock"))
+            # Arrow up recalls the command, Enter runs it again.
+            client.sendall(b"\x1b[A")
+            self.assertIn("Router#show clock",
+                          recv_until(client, "Router#show clock"))
+            client.sendall(b"\r")
+            self.assertIn("result:show clock",
+                          recv_until(client, "result:show clock"))
+            # ? shows help and restores the typed line.
+            client.sendall(b"show ?")
+            output = recv_until(client, "Router#show ")
+            self.assertIn("clock  Display the system clock", output)
+            client.sendall(b"\x03")
+            recv_until(client, "Router#")
+            self.assertEqual(fake.commands,
+                             ["show clock", "show clock"])
         finally:
             client.close()
             fake.stop()

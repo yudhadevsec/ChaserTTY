@@ -19,7 +19,9 @@ PuTTY (Raw TCP 127.0.0.1:2323)
 The bridge speaks Packet Tracer's PTMP text protocol, authenticates as a
 registered external application, opens the device command line through the IPC
 API, sends each line you type with `enterCommand`, and streams the
-`outputWritten` events back to PuTTY.
+`outputWritten` events back to PuTTY. Line editing and history run in the
+bridge. Tab completion and `?` help are sent to the device with `enterChar`,
+captured, and drawn back into PuTTY, so the answers are Packet Tracer's own.
 
 ## Requirements
 
@@ -62,6 +64,10 @@ python src\chasertty_bridge.py --device-index 1 --port 2323
 
 Then open PuTTY, set connection type to Raw, host `127.0.0.1`, port `2323`,
 and click Open. You should see the device prompt, for example `Router#`.
+Set PuTTY local echo to Force off and local line editing to Force off
+(Terminal settings). The bridge echoes what you type and does the line
+editing, like a real console. Local echo races the bridge corrections
+and the screen ends up showing a different line than the one edited.
 
 Order does not matter. If Packet Tracer is not open yet, PuTTY shows a
 waiting message and connects on its own once Packet Tracer and your
@@ -72,14 +78,24 @@ Packet Tracer is back.
 `--device-index` selects the device by its index in the topology. In the test
 lab, index 0 was a power distribution device and index 1 was Router0.
 
+The CLI behaves like a real console:
+
+- Arrow up and down, or Ctrl+P and Ctrl+N, recall earlier commands.
+- Tab completes the command, answered by Packet Tracer itself.
+- `?` shows IOS help for the typed text, then restores the line.
+- Left, right, Home, End, Backspace and Delete edit the line.
+  Ctrl+A, Ctrl+E, Ctrl+U, Ctrl+K and Ctrl+W work as in IOS.
+- Ctrl+C interrupts, Ctrl+Z leaves configuration mode.
+- The `--More--` pager takes Space for the next page, Enter for one more
+  line, and q to quit. The marker is erased when the next page prints.
+
 ## Limitations
 
 This is an MVP. Known limits:
 
 - One device at a time, chosen by index. There is no device picker yet.
-- Commands are sent line by line. Tab completion and arrow-key history do
-  not behave like a raw console yet. Ctrl+C and Ctrl+Z are forwarded to the
-  device.
+- Commands are sent line by line when you press Enter. Tab completion and
+  `?` help ask Packet Tracer and take a fraction of a second.
 - There is no installer yet. Setup is one script plus one ExApp registration
   in Packet Tracer.
 - The bridge listens on `127.0.0.1` only, but any local program can connect

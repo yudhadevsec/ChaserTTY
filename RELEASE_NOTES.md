@@ -1,7 +1,8 @@
 # ChaserTTY v0.1.3
 
-Stability release. No new features and no device behavior change, only
-reconnect and pager fixes before the v0.2.0 device picker work.
+Stability and console behavior release. No device picker yet, that is
+v0.2.0 work. This release makes the CLI feel like a real console and
+fixes reconnect and pager handling.
 
 ## Fixed
 
@@ -17,38 +18,61 @@ reconnect and pager fixes before the v0.2.0 device picker work.
   is pressed, instead of retrying forever or closing before the message
   can be read. Every session end is logged in the bridge window with
   its reason.
-- The --More-- pager works from PuTTY. Space on an empty line is forwarded
-  at once, before it was held until Enter and the page never advanced.
-- Pager cleanup is stronger. A marker split over two output chunks, a
-  marker glued to the first word of the next page, and the marker left on
-  screen from the previous page are all cleaned up. The trailing marker
-  still shows, it tells you to press Space.
+- The --More-- pager leaves no marker behind. The real marker chunk is
+  " --More-- " and the next chunk after Space is a lone newline, which
+  the old cleanup missed. The marker line is now erased when the next
+  page prints. Space pages, Enter shows one more line, q quits.
+- Arrow up and down recall earlier commands. Ctrl+P and Ctrl+N do the
+  same. The line being typed is kept when you browse history and come
+  back down.
+- Tab completes the command. The bridge asks Packet Tracer itself, so
+  completion matches the device and the current mode. Ambiguous or
+  invalid text stays as typed and the terminal bell rings.
+- ? shows IOS help for the typed text, then restores the line.
+- Left, right, Home, End, Backspace and Delete edit the line in place.
+  Ctrl+A, Ctrl+E, Ctrl+U, Ctrl+K and Ctrl+W work as in IOS.
+- Ctrl+C interrupts and Ctrl+Z leaves configuration mode. A syslog line
+  after the prompt, for example after Ctrl+Z, redraws the prompt.
 - Clear error messages when the config file is unreadable or the port is
   already in use, instead of a traceback. The bridge also answers
   --version, and the setup script writes the matching version.
 
+Set PuTTY local echo to Force off and local line editing to Force off.
+The bridge echoes what you type, like a real console.
+
 ## Tested
 
-- 35 unit tests pass without Packet Tracer, including reconnect tests
-  against a fake PTMP server: Packet Tracer closes and returns, PuTTY
-  connects before Packet Tracer, a wrong key stays on screen until
-  Enter, and the session end reason is logged.
+- 59 tests pass without Packet Tracer. Eleven of them drive the bridge
+  through a headless PuTTY harness: a fake IOS plus a terminal emulator
+  with scrollback, asserting on the final screen for paging with no
+  --More-- left, enable and exit prompts, configure terminal and
+  Ctrl+Z, arrow history, Tab completion, ? help, backspace and
+  mid-line insert, Ctrl+C, and disconnect with queued commands.
+- The pager marker can be split over output chunks at any point,
+  including " --" plus "More-- ". The partial marker is held until the
+  next chunk decides it, so Space always pages.
+- The bridge echoes typed characters itself. PuTTY local echo raced
+  the bridge corrections, so mid-line edits showed the wrong line.
 - Live on Windows with Cisco Packet Tracer 9.0.1 and Router0, on a test
-  port so the running session was not disturbed: show version paged with
-  two Space presses and the help listing with one, no pager leftovers, and
-  both ended on a clean Router# prompt.
-- The release zip was unpacked fresh, setup generated the uppercase KEY
-  tag and version 0.1.3, and the bridge from the zip ran and showed the
-  waiting message with Packet Tracer closed.
+  port so the running session was not disturbed: Tab completed "sh" to
+  "show ", arrow up recalled "show clock" and Enter ran it again, ?
+  showed help and restored the line, Backspace and mid-line insert
+  edited correctly, enable, configure terminal, Ctrl+Z and disable
+  tracked the prompt, and show version paged in two Space presses with
+  no --More-- left on screen and a clean prompt at the end.
+- Closing and reopening the real Packet Tracer mid-session was tested
+  by the user: the PuTTY session stayed open and reconnected on its own.
+- The release zip contains setup.bat and start_chasertty.bat, no config
+  and no secret. Setup writes the uppercase KEY tag and version 0.1.3,
+  covered by unit tests.
 
 ## Not tested yet
 
-- Closing and reopening the real Packet Tracer mid-session. Reconnect is
-  proven against the fake PTMP server, the live close test is left for the
-  user so an unsaved topology is never at risk.
+- The bridge-echo build in a real PuTTY window. The headless harness
+  covers the screen, a GUI check with local echo Force off is still
+  owed before publishing.
 - Switches, PC command prompts, and other Packet Tracer versions.
-- Tab completion, arrow-key history, and multiple simultaneous PuTTY
-  sessions.
+- Multiple simultaneous PuTTY sessions on one device.
 
 ## Quick start
 
