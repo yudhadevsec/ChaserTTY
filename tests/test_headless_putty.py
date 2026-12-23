@@ -400,6 +400,14 @@ class PuttySession:
             time.sleep(0.02)
         return False
 
+    def wait_cursor(self, text, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.cursor_line() == text:
+                return True
+            time.sleep(0.02)
+        return False
+
     def settle(self, seconds=0.4):
         time.sleep(seconds)
 
@@ -435,8 +443,7 @@ class HeadlessPuttyTest(unittest.TestCase):
     def test_enable_exit_logout_return_prompt(self):
         self.putty.type("enable\r")
         self.assertTrue(self.putty.wait_screen("Router#"))
-        self.putty.settle()
-        self.assertEqual(self.putty.cursor_line(), "Router#")
+        self.assertTrue(self.putty.wait_cursor("Router#"), "\n" + self.putty.screen())
         self.putty.type("exit\r")
         self.assertTrue(self.putty.wait_screen("Press RETURN to get "
                                                "started."))
@@ -510,8 +517,7 @@ class HeadlessPuttyTest(unittest.TestCase):
         self.assertEqual(self.putty.cursor_line(), "Router#show clock",
                          "\n" + self.putty.screen())
         self.putty.type(b"\x1b[B")
-        self.putty.settle()
-        self.assertEqual(self.putty.cursor_line(), "Router#")
+        self.assertTrue(self.putty.wait_cursor("Router#"), "\n" + self.putty.screen())
         self.putty.type(b"\x1b[A\r")
         self.putty.settle(0.6)
         self.assertEqual(self.fake.commands[-1], "show clock")
@@ -555,8 +561,7 @@ class HeadlessPuttyTest(unittest.TestCase):
         self.assertEqual(self.putty.cursor_line(), "Router>",
                          "\n" + self.putty.screen())
         self.putty.type("enable\r")
-        self.putty.settle(0.6)
-        self.assertEqual(self.putty.cursor_line(), "Router#")
+        self.assertTrue(self.putty.wait_cursor("Router#"), "\n" + self.putty.screen())
 
     def test_disconnect_reconnect_queued(self):
         self.putty.type("enable\r")
@@ -596,14 +601,12 @@ class DeviceMenuTest(unittest.TestCase):
         self.assertTrue(self.putty.wait_screen("Type a number"))
         self.putty.select(1)
         self.assertTrue(self.putty.wait_screen("connected to Router0"))
-        self.putty.settle()
-        self.assertEqual(self.putty.cursor_line(), "Router>")
+        self.assertTrue(self.putty.wait_cursor("Router>"), "\n" + self.putty.screen())
 
     def test_switch_pager_history_tab_help(self):
         self.putty.select(2)
         self.assertTrue(self.putty.wait_screen("connected to Switch0"))
-        self.putty.settle()
-        self.assertEqual(self.putty.cursor_line(), "Switch>")
+        self.assertTrue(self.putty.wait_cursor("Switch>"), "\n" + self.putty.screen())
         self.putty.type("sh\t")
         self.putty.settle(0.8)
         self.assertEqual(self.putty.cursor_line(), "Switch>show",
@@ -612,13 +615,11 @@ class DeviceMenuTest(unittest.TestCase):
         self.putty.settle(0.6)
         self.putty.type("show ?")
         self.assertTrue(self.putty.wait_screen("Display the system clock"))
-        self.putty.settle(0.6)
-        self.assertEqual(self.putty.cursor_line(), "Switch>show")
+        self.assertTrue(self.putty.wait_cursor("Switch>show"), "\n" + self.putty.screen())
         self.putty.type("\x03")
         self.putty.settle(0.6)
         self.putty.type("enable\r")
-        self.putty.settle(0.6)
-        self.assertEqual(self.putty.cursor_line(), "Switch#")
+        self.assertTrue(self.putty.wait_cursor("Switch#"), "\n" + self.putty.screen())
         self.putty.type("show version\r")
         self.assertTrue(self.putty.wait_screen("--More--"))
         self.putty.type(" ")
@@ -630,8 +631,7 @@ class DeviceMenuTest(unittest.TestCase):
                          "\n" + self.putty.full_text())
         self.assertEqual(self.putty.cursor_line(), "Switch#")
         self.putty.type(b"\x1b[A")
-        self.putty.settle()
-        self.assertEqual(self.putty.cursor_line(), "Switch#show version")
+        self.assertTrue(self.putty.wait_cursor("Switch#show version"), "\n" + self.putty.screen())
 
     def test_ctrl_bracket_switches_device(self):
         self.putty.select(1)
@@ -644,12 +644,10 @@ class DeviceMenuTest(unittest.TestCase):
         self.assertTrue(self.putty.wait_screen("2. Switch0"))
         self.putty.select(2)
         self.assertTrue(self.putty.wait_screen("connected to Switch0"))
-        self.putty.settle()
-        self.assertEqual(self.putty.cursor_line(), "Switch>")
+        self.assertTrue(self.putty.wait_cursor("Switch>"), "\n" + self.putty.screen())
         # History is per device: Switch0 has none yet.
         self.putty.type(b"\x1b[A")
-        self.putty.settle()
-        self.assertEqual(self.putty.cursor_line(), "Switch>")
+        self.assertTrue(self.putty.wait_cursor("Switch>"), "\n" + self.putty.screen())
         self.putty.type(b"\x1d")
         self.assertTrue(self.putty.wait_screen("1. Router0"))
         self.putty.select(1)

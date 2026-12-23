@@ -801,6 +801,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
     selected_name = ""
     menu_devices = []
     menu_input = ""
+    menu_buffer = bytearray()  # typed while the menu reconnects
     histories = {}
     out_filter = OutputFilter()
     delay = reconnect_delay
@@ -983,6 +984,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
 
     def process_menu_input(data):
         nonlocal menu_input, menu_devices
+        data = re.sub(rb"\x1b\[[0-9;]*[A-Za-z~]|\x1bO[A-Za-z]", b"", data)
         for byte in data:
             if byte in (13, 10):
                 safe_send("\r\n")
@@ -1014,6 +1016,8 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         if line is None:
             if pt is not None:
                 process_menu_input(data)
+            else:
+                menu_buffer.extend(data)
             return
         if menu_mode and b"\x1d" in data and not out_filter.pager_active:
             back_to_menu()
@@ -1131,6 +1135,10 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                         safe_send(f"ChaserTTY {__version__} connected "
                                   "to Packet Tracer\r\n")
                         show_menu()
+                        if menu_buffer:
+                            buffered = bytes(menu_buffer)
+                            menu_buffer.clear()
+                            process_menu_input(buffered)
                     else:
                         verb = "reconnected to" if ever_connected \
                             else "connected to"
