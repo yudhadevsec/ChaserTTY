@@ -149,7 +149,7 @@ class FakeIOS:
     @property
     def prompt(self):
         return {"user": "Router>", "priv": "Router#",
-                "config": "Router(config)#"}[self.mode]
+                "config": "Router(config)#", "logout": ""}[self.mode]
 
     def start(self):
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -214,6 +214,8 @@ class FakeIOS:
     def _command(self, conn, command):
         self.commands.append(command)
         cmd = command.strip()
+        if self.mode == "logout":
+            return  # logged out: commands do nothing, RETURN wakes it
         if cmd == "show version":
             self.pager_page = 1
             self._output(conn, f"{command}\n{VERSION_PAGE_1}\n")
@@ -221,9 +223,19 @@ class FakeIOS:
         elif cmd == "enable":
             self.mode = "priv"
             self._output(conn, f"{command}\n{self.prompt}")
-        elif cmd in ("exit", "disable"):
-            self.mode = "user" if self.mode == "priv" else "priv"
+        elif cmd == "disable":
+            self.mode = "user"
             self._output(conn, f"{command}\n{self.prompt}")
+        elif cmd == "exit" and self.mode == "config":
+            self.mode = "priv"
+            self._output(conn, f"{command}\n{self.prompt}")
+        elif cmd == "exit":
+            # Real console logout: no prompt until RETURN is pressed.
+            # enterCommand cannot wake it, only a key press can.
+            self.mode = "logout"
+            self._output(conn, f"{command}\n\n\nRouter con0 is now "
+                               f"available\n\n\nPress RETURN to get "
+                               f"started.\n\n\n")
         elif cmd in ("configure terminal", "conf t"):
             self.mode = "config"
             self._output(conn, f"{command}\nEnter configuration commands, "
@@ -238,6 +250,11 @@ class FakeIOS:
                                f"{self.prompt}")
 
     def _enter_char(self, conn, byte):
+        if self.mode == "logout":
+            if byte in (13, 10):
+                self.mode = "user"
+                self._output(conn, f"\n{self.prompt}")
+            return
         if self.pager_page:
             if byte == 32:  # Space: lone newline chunk, then next page
                 self._output(conn, "\n")
@@ -387,12 +404,43 @@ class HeadlessPuttyTest(unittest.TestCase):
         self.putty.close()
         self.fake.stop()
 
-    def test_enable_exit_prompt(self):
+    def test_enable_exit_logout_return_prompt(self):
         self.putty.type("enable\r")
         self.assertTrue(self.putty.wait_screen("Router#"))
         self.putty.settle()
         self.assertEqual(self.putty.cursor_line(), "Router#")
         self.putty.type("exit\r")
+        self.assertTrue(self.putty.wait_screen("Press RETURN to get "
+                                               "started."))
+        self.putty.settle(0.6)
+        # RETURN wakes the console, back to user EXEC.
+        self.putty.type("\r")
+        self.putty.settle(0.6)
+        self.assertEqual(self.putty.cursor_line(), "Router>",
+                         "\n" + self.putty.screen())
+        self.putty.type("enable\r")
+        self.putty.settle(0.6)
+        self.assertEqual(self.putty.cursor_line(), "Router#",
+                         "\n" + self.putty.screen())
+
+    def test_typed_command_at_press_return_runs_after_wake(self):
+        self.putty.type("enable\r")
+        self.putty.settle()
+        self.putty.type("exit\r")
+        self.assertTrue(self.putty.wait_screen("Press RETURN to get "
+                                               "started."))
+        self.putty.settle(0.6)
+        # Typing enable and Enter at the logout screen wakes the
+        # console first, then the queued command runs.
+        self.putty.type("enable\r")
+        self.putty.settle(0.8)
+        self.assertEqual(self.putty.cursor_line(), "Router#",
+                         "\n" + self.putty.screen())
+
+    def test_disable_returns_user_prompt(self):
+        self.putty.type("enable\r")
+        self.putty.settle()
+        self.putty.type("disable\r")
         self.putty.settle(0.6)
         self.assertEqual(self.putty.cursor_line(), "Router>",
                          "\n" + self.putty.screen())

@@ -33,6 +33,9 @@ fixes reconnect and pager handling.
   Ctrl+A, Ctrl+E, Ctrl+U, Ctrl+K and Ctrl+W work as in IOS.
 - Ctrl+C interrupts and Ctrl+Z leaves configuration mode. A syslog line
   after the prompt, for example after Ctrl+Z, redraws the prompt.
+- Exit logs the console out like IOS. At Press RETURN to get started,
+  Enter wakes the console back to the user prompt, and a command typed
+  at the logout screen runs once the prompt is back.
 - Clear error messages when the config file is unreadable or the port is
   already in use, instead of a traceback. The bridge also answers
   --version, and the setup script writes the matching version.
@@ -42,10 +45,10 @@ The bridge echoes what you type, like a real console.
 
 ## Tested
 
-- 59 tests pass without Packet Tracer. Eleven of them drive the bridge
+- 61 tests pass without Packet Tracer. Thirteen of them drive the bridge
   through a headless PuTTY harness: a fake IOS plus a terminal emulator
   with scrollback, asserting on the final screen for paging with no
-  --More-- left, enable and exit prompts, configure terminal and
+  --More-- left, enable, exit logout with Press RETURN, configure terminal and
   Ctrl+Z, arrow history, Tab completion, ? help, backspace and
   mid-line insert, Ctrl+C, and disconnect with queued commands.
 - The pager marker can be split over output chunks at any point,

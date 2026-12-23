@@ -92,6 +92,7 @@ class OutputFilter:
         self._more_shown = False  # pager marker is on screen, waiting
         self.prompt = ""       # current device prompt, e.g. Router#
         self.waiting_input = False  # device asked a question, e.g. Password:
+        self.waiting_return = False  # logged out, Press RETURN to start
 
     def expect_echo(self, command):
         self._echo = command.strip() or None
@@ -183,6 +184,13 @@ class OutputFilter:
         self.waiting_input = bool(re.search(
             r"(?i)(password|username|confirm|\[yes/no\]|\[confirm\])"
             r"[^ \n]*[ :\]]*$", tail)) and not self._more_shown
+        if "Press RETURN to get started" in text:
+            # Console logout. No prompt follows until RETURN is
+            # pressed, so the command queue must not wait for one:
+            # Enter would sit queued forever and the screen stays
+            # blank. flush_pending wakes the console with enterChar.
+            self.waiting_return = True
+            self._awaiting = False
         return text
 
     def _dedupe_prompt(self, text):
@@ -203,6 +211,7 @@ class OutputFilter:
             self._last_prompt = match.group(1)
             self.prompt = match.group(1)
             self._awaiting = False
+            self.waiting_return = False
             if not text.endswith("\n"):
                 text += "\n"
             return text + match.group(1)
@@ -213,6 +222,7 @@ class OutputFilter:
             self._last_prompt = stripped
             self.prompt = stripped
             self._awaiting = False
+            self.waiting_return = False
             return text
         if not stripped:
             return text
@@ -221,6 +231,7 @@ class OutputFilter:
             self._last_prompt = tail
             self.prompt = tail
             self._awaiting = False
+            self.waiting_return = False
         return text
 
 
@@ -757,7 +768,9 @@ def handle_client(client, device_index, app_id, app_key,
             return
         was_busy = out_filter.busy
         cleaned = out_filter.feed(text)
-        if out_filter.prompt:
+        if out_filter.waiting_return:
+            editor.prompt = ""  # logged out, no prompt to redraw
+        elif out_filter.prompt:
             editor.prompt = out_filter.prompt
         if not cleaned:
             return
@@ -888,10 +901,35 @@ def handle_client(client, device_index, app_id, app_key,
             return
         process_items(editor.feed(data))
 
+    wake_echo = False  # queued command still needs its echo after wake
+
     def flush_pending():
-        while pending and pt is not None and not out_filter.pager_active \
-                and (not out_filter.busy or out_filter.waiting_input):
-            send_command(pending.popleft())
+        nonlocal wake_echo
+        while pending and pt is not None and not out_filter.pager_active:
+            if out_filter.waiting_return:
+                # Logged out at Press RETURN. Only a key press wakes
+                # the console, enterCommand does nothing there. An
+                # empty Enter is the wake itself; a typed command
+                # stays queued and runs once the prompt is back.
+                out_filter.waiting_return = False
+                out_filter.expect_echo("")
+                enter_char(13)
+                if not pending[0].strip():
+                    pending.popleft()
+                else:
+                    wake_echo = True
+                break
+            if out_filter.busy and not out_filter.waiting_input:
+                break
+            command = pending.popleft()
+            if wake_echo:
+                # The command was typed at the logout screen, before
+                # the prompt came back. Echo it after the prompt like
+                # a real console, else the next prompt lands on the
+                # same line: Router>Router#
+                wake_echo = False
+                safe_send(command + "\r\n")
+            send_command(command)
 
     try:
         while not client_dead.is_set():
