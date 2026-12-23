@@ -22,7 +22,7 @@ jobs:
       - name: Build release zip
         run: |
           mkdir -p dist/ChaserTTY
-          cp -r src tools extensions README.md LICENSE start_chasertty.bat config.example.json .gitignore dist/ChaserTTY/
+          cp -r src tools extensions README.md LICENSE setup.bat start_chasertty.bat config.example.json .gitignore dist/ChaserTTY/
           cd dist && zip -r "ChaserTTY-${GITHUB_REF_NAME}.zip" ChaserTTY
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
