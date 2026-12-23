@@ -400,6 +400,14 @@ class PuttySession:
             time.sleep(0.02)
         return False
 
+    def wait_count(self, needle, count, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.full_text().count(needle) >= count:
+                return True
+            time.sleep(0.02)
+        return False
+
     def wait_cursor(self, text, timeout=5):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -641,22 +649,21 @@ class DeviceMenuTest(unittest.TestCase):
         self.assertTrue(self.putty.wait_screen("*05:44:00"))
         self.putty.settle()
         self.putty.type(b"\x1d")  # Ctrl+] back to the menu
-        self.assertTrue(self.putty.wait_screen("2. Switch0"))
-        self.putty.select(2)
+        self.assertTrue(self.putty.wait_count("Select device", 2))
+        self.putty.type("2\r")
         self.assertTrue(self.putty.wait_screen("connected to Switch0"))
         self.assertTrue(self.putty.wait_cursor("Switch>"), "\n" + self.putty.screen())
         # History is per device: Switch0 has none yet.
         self.putty.type(b"\x1b[A")
         self.assertTrue(self.putty.wait_cursor("Switch>"), "\n" + self.putty.screen())
         self.putty.type(b"\x1d")
-        self.assertTrue(self.putty.wait_screen("1. Router0"))
-        self.putty.select(1)
-        self.assertTrue(self.putty.wait_screen("connected to Router0"))
-        self.putty.settle()
+        self.assertTrue(self.putty.wait_count("Select device", 3))
+        self.putty.type("1\r")
+        self.assertTrue(self.putty.wait_cursor("Router>"),
+                        "\n" + self.putty.screen())
         self.putty.type(b"\x1b[A")
-        self.putty.settle()
-        self.assertEqual(self.putty.cursor_line(), "Router>show clock",
-                         "\n" + self.putty.screen())
+        self.assertTrue(self.putty.wait_cursor("Router>show clock"),
+                        "\n" + self.putty.screen())
 
 
 class PagerSplitMarkerTest(unittest.TestCase):
