@@ -922,6 +922,19 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
             if kind == "send":
                 safe_send(value)
             elif kind == "command":
+                if menu_mode and value.strip().lower() in ("exit", "logout") \
+                        and editor.prompt.endswith(">") \
+                        and not out_filter.busy \
+                        and not out_filter.waiting_input \
+                        and not out_filter.waiting_return:
+                    # Exit from user EXEC returns to the device menu
+                    # instead of logging the console out again. From
+                    # privileged EXEC the first exit still logs out
+                    # like a real console, Press RETURN lands back at
+                    # Router>, and the second exit reaches this menu.
+                    # Ctrl+] does the same from any mode.
+                    back_to_menu()
+                    return
                 pending.append(value)
             elif kind == "tab":
                 do_tab()
@@ -960,7 +973,8 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         safe_send(f"ChaserTTY {__version__} {verb} {name} "
                   "(Packet Tracer IPC)\r\n")
         if menu_mode:
-            safe_send("Ctrl+] returns to the device menu.\r\n")
+            safe_send("Ctrl+] or exit twice returns to the device "
+                      "menu.\r\n")
         if prompt:
             safe_send(prompt)
         log(f"{verb} {name}")

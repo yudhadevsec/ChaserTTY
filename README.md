@@ -75,7 +75,10 @@ Select device (number, Enter):
 
 Press Ctrl+] inside a session to return to the device menu and pick
 another device, without restarting the bridge or closing PuTTY.
-Command history is kept per device.
+Exiting twice does the same: the first `exit` from `Router#` logs the
+console out like a real console, Press RETURN lands back at `Router>`,
+and `exit` from there returns to the device menu. Command history is
+kept per device.
 
 Order does not matter. If Packet Tracer is not open yet, PuTTY shows a
 waiting message and connects on its own once Packet Tracer and your
@@ -105,7 +108,8 @@ The CLI behaves like a real console:
 
 This is an MVP. Known limits:
 
-- One device at a time per PuTTY session. Ctrl+] switches device.
+- One device at a time per PuTTY session. Ctrl+] or exit twice
+  switches device.
 - Commands are sent line by line when you press Enter. Tab completion and
   `?` help ask Packet Tracer and take a fraction of a second.
 - There is no installer yet. Setup is one script plus one ExApp registration

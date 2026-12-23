@@ -12,7 +12,10 @@ before you connect. The bridge echoes what you type, like a real console.
   Tracer over IPC. Type the number and press Enter.
 - Ctrl+] inside a session returns to the device menu. Pick another
   device without restarting the bridge or closing PuTTY. Command
-  history is kept per device.
+  history is kept per device. Exiting twice does the same: the first
+  `exit` from `Router#` logs the console out like a real console,
+  Press RETURN lands back at `Router>`, and `exit` from there returns
+  to the device menu.
 - Devices without an IOS CLI are not listed, for example a power
   distribution device. PC command prompts are skipped for now.
 - Fallback if listing fails: `--device-index 1` skips the menu, or set
@@ -25,12 +28,13 @@ RETURN, and fatal errors that stay on screen until Enter.
 
 ## Tested
 
-- 65 tests pass without Packet Tracer. The headless PuTTY harness now
+- 66 tests pass without Packet Tracer. The headless PuTTY harness now
   runs a fake topology with a power device, Router0, and Switch0:
   the menu lists only CLI devices, an invalid choice shows the menu
   again, Switch0 paging leaves no --More-- behind, Tab, ? help, and
-  arrow history work on the switch, and Ctrl+] switches devices with
-  history kept per device. All v0.1.3 scenarios still pass.
+  arrow history work on the switch, Ctrl+] switches devices with
+  history kept per device, and exit twice returns to the menu. All
+  v0.1.3 scenarios still pass.
 - Device listing was probed live on Packet Tracer 9.0.1: device count,
   name, and model read over IPC, Router0 prompt answered, the power
   distribution device has no command line and is skipped.

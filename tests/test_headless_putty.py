@@ -666,6 +666,39 @@ class DeviceMenuTest(unittest.TestCase):
                         "\n" + self.putty.screen())
 
 
+    def test_exit_twice_returns_to_menu(self):
+        self.putty.select(1)
+        self.assertTrue(self.putty.wait_screen("connected to Router0"))
+        self.assertTrue(self.putty.wait_cursor("Router>"),
+                        "\n" + self.putty.screen())
+        self.putty.type("enable\r")
+        self.assertTrue(self.putty.wait_cursor("Router#"),
+                        "\n" + self.putty.screen())
+        # First exit from Router# logs the console out, like real IOS.
+        self.putty.type("exit\r")
+        self.assertTrue(self.putty.wait_screen("Press RETURN to get "
+                                               "started."))
+        self.putty.settle(0.6)
+        self.putty.type("\r")
+        self.assertTrue(self.putty.wait_cursor("Router>"),
+                        "\n" + self.putty.screen())
+        # Second exit, from Router>, returns to the device menu
+        # instead of logging out again. It is not sent to the device.
+        self.putty.type("exit\r")
+        self.assertTrue(self.putty.wait_count("Select device", 2),
+                        "\n" + self.putty.full_text())
+        self.assertEqual(self.fake.commands.count("exit"), 1)
+        self.putty.type("2\r")
+        self.assertTrue(self.putty.wait_screen("connected to Switch0"))
+        self.assertTrue(self.putty.wait_cursor("Switch>"),
+                        "\n" + self.putty.screen())
+        # Exit straight from user EXEC also reaches the menu.
+        self.putty.type("exit\r")
+        self.assertTrue(self.putty.wait_count("Select device", 3),
+                        "\n" + self.putty.full_text())
+        self.assertEqual(self.fake.commands.count("exit"), 1)
+
+
 class PagerSplitMarkerTest(unittest.TestCase):
     def run_split(self, split):
         fake = FakeIOS(marker_split=split)
