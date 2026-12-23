@@ -285,7 +285,7 @@ class FakeIOS:
         elif byte == 0x3F:  # ? help, then redraw
             self._output(conn, f"?\n  clock  Display the system clock\n"
                                f"  version  System hardware and software\n"
-                               f"{self.prompt_of(dev)}{dev["line_text"]}")
+                               f"{self.prompt_of(dev)}{dev['line_text']}")
         elif byte == 3:  # Ctrl+C
             dev["line_text"] = ""
             self._output(conn, f"\n{self.prompt_of(dev)}")
