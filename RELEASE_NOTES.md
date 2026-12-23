@@ -1,54 +1,45 @@
-# ChaserTTY v0.1.1
+# ChaserTTY v0.1.2
 
-Fix release for the v0.1.0 MVP. No new features, only the rough edges found
-in first use.
+Fix release for bugs found while testing v0.1.1 on a real machine.
+If you downloaded v0.1.1, use this version instead. The v0.1.1 tag is
+left as published, so the fix ships as v0.1.2.
 
 ## Fixed
 
-- Typed commands no longer echo twice in PuTTY. The bridge drops the command
-  echo that Packet Tracer writes back, since PuTTY already echoes locally.
-- The prompt no longer appears twice after --More-- paging.
-- Ctrl+C aborts the current line and Ctrl+Z leaves config mode, forwarded to
-  the device with enterChar. Before, control bytes were glued onto the next
-  command and could corrupt the session.
-- Backspace edits the line before it is sent.
-
-## Setup
-
-- One script: python tools/setup.py, or double-click setup.bat. It generates
-  the local key, finds Packet Tracer's meta.exe, builds the ExApp package,
-  and prints the exact registration steps.
-- Fixed the meta.exe path and command format in the docs. The tool lives in
-  the bin folder and takes the output file first, with no -o flag.
+- Authentication failed for every v0.1.1 download. The setup script wrote
+  the ExApp key with a lowercase XML tag, and Packet Tracer only reads
+  the uppercase tag. Setup now writes the correct tag. This was verified
+  on the test machine: after the fix and one ExApp re-registration, PuTTY
+  connected to Router0 and commands worked.
+- setup.bat was missing from the v0.1.1 release zip. The release workflow
+  now includes it, so the zip matches the setup steps in the README.
+- Pager leftovers are cleaned up. After --More-- paging, the next page no
+  longer starts with a stray marker glued to the first line. A trailing
+  marker is kept, since it tells you to press Space.
 
 ## Tested
 
-Verified on Windows with Cisco Packet Tracer 9.0.1 and Router0, on a test
-port so the running session was not disturbed:
-
-- show clock returns the clock and a single Router# prompt, with no doubled
-  command echo.
-- A partial line followed by Ctrl+C returns a clean prompt, and the next
-  show clock works.
-- conf t, hostname Router, then Ctrl+Z returns to Router# with the config
-  log message.
-- show version pages through --More-- and ends with one Router# prompt.
-- tools/setup.py builds extensions/chasertty.pta with the real meta.exe.
-- 17 unit tests pass without Packet Tracer, including new tests for the
-  output filter and input parsing.
+- 23 unit tests pass without Packet Tracer, including new tests that guard
+  the uppercase key tag, the release zip contents, and pager cleanup.
+- The key tag fix was proven live on Windows with Cisco Packet Tracer
+  9.0.1 and Router0: show clock, show ip interface brief, and the help
+  listing with --More-- paging all worked from PuTTY.
+- The pager cleanup itself is covered by unit tests. It has not been
+  re-verified live in PuTTY yet.
 
 ## Not tested yet
 
-- Registering the new ExApp in the Packet Tracer GUI during this release.
-  The bridge logic was tested through the already registered ExApp.
 - Switches, PC command prompts, and other Packet Tracer versions.
 - Tab completion, arrow-key history, multiple simultaneous PuTTY sessions,
   and automatic reconnect.
 
 ## Quick start
 
-1. python tools/setup.py
+1. Double-click setup.bat, or run python tools/setup.py.
 2. Register extensions/chasertty.pta under Extensions, IPC, Configure Apps.
+   If you registered the v0.1.1 ExApp before, remove it first, then add the
+   new one. Do not run setup again after registering, each setup run makes
+   a new key.
 3. Open your topology in Packet Tracer.
 4. Run start_chasertty.bat.
 5. Open PuTTY with connection type Raw, host 127.0.0.1, port 2323.

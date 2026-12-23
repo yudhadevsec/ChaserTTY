@@ -117,3 +117,46 @@ class ParseInputTest(unittest.TestCase):
         self.assertEqual(buf, b"show ")
         buf, actions = bridge.parse_input(buf, b"clock\n")
         self.assertEqual(actions, [("command", "show clock")])
+
+
+class ReleasePackageTest(unittest.TestCase):
+    """Guards for bugs found by a real user testing v0.1.1."""
+
+    def _read(self, *parts):
+        path = os.path.join(os.path.dirname(__file__), "..", *parts)
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_setup_writes_uppercase_key_tag(self):
+        # Packet Tracer ignores a lowercase <key> tag and authentication
+        # fails for every downloader. The tag must be <KEY>.
+        setup = self._read("tools", "setup.py")
+        self.assertIn("<KEY>{app_key}</KEY>", setup)
+        self.assertNotIn("<key>", setup)
+
+    def test_example_xml_uses_uppercase_key_tag(self):
+        example = self._read("extensions", "chasertty.example.xml")
+        self.assertIn("<KEY>", example)
+        self.assertNotIn("<key>", example)
+
+    def test_release_zip_includes_setup_bat(self):
+        workflow = self._read(".github", "workflows", "release.yml")
+        self.assertIn("setup.bat", workflow)
+        self.assertIn("start_chasertty.bat", workflow)
+
+
+class PagerCleanupTest(unittest.TestCase):
+    def test_more_marker_before_content_dropped(self):
+        f = bridge.OutputFilter()
+        self.assertEqual(f.feed("--More-- resume   Resume a session\n"),
+                         "resume   Resume a session\n")
+
+    def test_more_marker_before_newline_dropped(self):
+        f = bridge.OutputFilter()
+        self.assertEqual(f.feed("--More--\nrmdir   Remove a directory\n"),
+                         "rmdir   Remove a directory\n")
+
+    def test_trailing_more_marker_kept(self):
+        f = bridge.OutputFilter()
+        self.assertEqual(f.feed("show   Show information\n--More-- "),
+                         "show   Show information\n--More-- ")

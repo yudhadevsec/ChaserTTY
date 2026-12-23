@@ -30,7 +30,7 @@ XML_TEMPLATE = """<?xml version='1.0' encoding='utf-8'?>
   <AUTHOR>ChaserTTY Project</AUTHOR>
   <CONTACT>local</CONTACT>
   <EXECUTABLE_PATH>python.exe</EXECUTABLE_PATH>
-  <key>{app_key}</key>
+  <KEY>{app_key}</KEY>
   <SECURITY_SETTINGS>
     <PRIVILEGE>IPC</PRIVILEGE>
     <PRIVILEGE>GET_NETWORK_INFO</PRIVILEGE>

@@ -108,6 +108,12 @@ class OutputFilter:
             if self._echo and text:
                 # First line was not the echo; keep the text as is.
                 self._echo = None
+        # Pager leftovers: after Space, Packet Tracer prefixes the next
+        # page with the --More-- marker, e.g. "--More-- resume" or
+        # "--More--\nrmdir". Drop the marker when real output follows it.
+        # A trailing marker is kept, it tells the user to press Space.
+        text = re.sub(r"--More--[ \t]+(?=\S)", "", text)
+        text = re.sub(r"--More--[ \t]*\r?\n(?=\S)", "", text)
         return self._dedupe_prompt(text)
 
     def _dedupe_prompt(self, text):
