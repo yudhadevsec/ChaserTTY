@@ -10,7 +10,9 @@ repository root, or the path in CHASERTTY_CONFIG). Run tools/setup.py once to
 generate that file. The config file is gitignored and must never be committed.
 """
 import argparse
+import collections
 import json
+import queue
 import re
 import os
 import socket
@@ -19,9 +21,15 @@ import threading
 import time
 import uuid
 
+__version__ = "0.1.3"
+
 PT_HOST, PT_PORT = "127.0.0.1", 39000
 ENC = "utf-8"
 DEFAULT_APP_ID = "net.chasertty.bridge"
+
+
+class AuthError(RuntimeError):
+    """Packet Tracer rejected the APP_KEY. Retrying cannot fix this."""
 
 
 def load_config():
@@ -68,7 +76,7 @@ PROMPT_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:\([^)]*\))?[#>]$")
 class OutputFilter:
     """Clean Packet Tracer output for a PuTTY Raw session.
 
-    PuTTY echoes typed characters locally, and Packet Tracer echoes the
+    The bridge echoes typed characters, and Packet Tracer echoes the
     submitted command again in outputWritten, so commands appeared twice.
     After --More-- paging the prompt can also be written twice. This filter
     drops the echoed command line and a repeated prompt that directly
@@ -80,11 +88,17 @@ class OutputFilter:
         self._pending = ""     # partial text held while matching the echo
         self._last_prompt = "" # last prompt emitted at the end of output
         self._awaiting = False # a command was sent since the last prompt
+        self._pager_pending = ""  # partial --More-- marker split over chunks
+        self._more_shown = False  # pager marker is on screen, waiting
+        self.prompt = ""       # current device prompt, e.g. Router#
+        self.waiting_input = False  # device asked a question, e.g. Password:
+        self.waiting_return = False  # logged out, Press RETURN to start
 
     def expect_echo(self, command):
         self._echo = command.strip() or None
         self._pending = ""
         self._awaiting = True
+        self.waiting_input = False
 
     def feed(self, text):
         if self._echo:
@@ -108,13 +122,76 @@ class OutputFilter:
             if self._echo and text:
                 # First line was not the echo; keep the text as is.
                 self._echo = None
-        # Pager leftovers: after Space, Packet Tracer prefixes the next
-        # page with the --More-- marker, e.g. "--More-- resume" or
-        # "--More--\nrmdir". Drop the marker when real output follows it.
-        # A trailing marker is kept, it tells the user to press Space.
-        text = re.sub(r"--More--[ \t]+(?=\S)", "", text)
-        text = re.sub(r"--More--[ \t]*\r?\n(?=\S)", "", text)
-        return self._dedupe_prompt(text)
+        return self._clean_pager(text)
+
+    @property
+    def pager_active(self):
+        return self._more_shown
+
+    @property
+    def busy(self):
+        return self._awaiting
+
+    def _clean_pager(self, text):
+        # The real marker chunk is " --More-- " with a leading and a
+        # trailing space, at the end of a page. After Space the next
+        # chunk is often a lone "\n", then the page content. The marker
+        # stays on screen until real content arrives, then its line is
+        # erased before the content prints, so no --More-- is left in
+        # the scrollback. A trailing marker is kept, it tells the user
+        # to press Space. Only a marker at the start of a line counts,
+        # so banner text is left alone.
+        text = self._pager_pending + text
+        self._pager_pending = ""
+        # The marker can be split over two outputWritten chunks at any
+        # point, including " --" + "More-- ". Hold a trailing partial
+        # marker at the start of a line until the next chunk decides
+        # it. Without this the pager never activates and Space is
+        # typed into the line editor instead of paging.
+        # A complete marker without its trailing space is shown at
+        # once, not held: it may be the final chunk before Space.
+        for marker in (" --More--", "--More--"):
+            held = False
+            for cut in range(min(len(marker) - 1, len(text)), 0, -1):
+                suffix = text[-cut:]
+                if marker.startswith(suffix) and (
+                        len(text) == cut or text[-cut - 1] in "\r\n"):
+                    self._pager_pending = suffix
+                    text = text[:-cut]
+                    held = True
+                    break
+            if held:
+                break
+        if not text:
+            return ""
+        # Erase sequence some consoles send after the marker: backspaces
+        # and spaces that wipe it, then a carriage return.
+        text = re.sub(r"(^|[\r\n]) ?--More--(?:\x08+[ ]*)+\r?", r"\1", text)
+        text = re.sub(r"(^|[\r\n]) ?--More--[ \t]+(?=\S)", r"\1", text)
+        text = re.sub(r"(^|[\r\n]) ?--More--[ \t]*\r?\n(?=\S)", r"\1", text)
+        text = re.sub(r"(^|[\r\n]) ?--More--(?=\S)", r"\1", text)
+        text = self._dedupe_prompt(text)
+        if self._more_shown:
+            if not text.strip():
+                # Lone newline after Space. Swallow it and keep the
+                # marker shown until the page content arrives.
+                return ""
+            # Wipe the marker line, then print the next page on it.
+            text = "\r\x1b[K" + text.lstrip("\r\n")
+            self._more_shown = False
+        self._more_shown = bool(re.search(r"(?:^|[\r\n]) ?--More-- ?$", text))
+        tail = text.rstrip("\r\n").rsplit("\n", 1)[-1]
+        self.waiting_input = bool(re.search(
+            r"(?i)(password|username|confirm|\[yes/no\]|\[confirm\])"
+            r"[^ \n]*[ :\]]*$", tail)) and not self._more_shown
+        if "Press RETURN to get started" in text:
+            # Console logout. No prompt follows until RETURN is
+            # pressed, so the command queue must not wait for one:
+            # Enter would sit queued forever and the screen stays
+            # blank. flush_pending wakes the console with enterChar.
+            self.waiting_return = True
+            self._awaiting = False
+        return text
 
     def _dedupe_prompt(self, text):
         if not text:
@@ -122,53 +199,318 @@ class OutputFilter:
         # Collapse "Router#\n\nRouter#" and "Router#Router#" at line ends.
         text = re.sub(r"([A-Za-z0-9_.-]+(?:\([^)]*\))?[#>])[ \t]*(?:\r?\n[ \t]*){1,3}\1(?=$|\r|\n)",
                       r"\1", text)
+        # Prompt followed by a syslog line in the same chunk, e.g.
+        # Ctrl+Z: "^Z\nRouter#\n%SYS-5-CONFIG_I: ...\n". The prompt
+        # still counts, and it is redrawn after the syslog line like
+        # a real console does.
+        match = None
+        for match in re.finditer(
+                r"(?:^|\n)([A-Za-z0-9_.-]+(?:\([^)]*\))?[#>])\n", text):
+            pass
+        if match and text[match.end():].strip():
+            self._last_prompt = match.group(1)
+            self.prompt = match.group(1)
+            self._awaiting = False
+            self.waiting_return = False
+            if not text.endswith("\n"):
+                text += "\n"
+            return text + match.group(1)
         stripped = text.strip()
         if PROMPT_RE.match(stripped):
             if stripped == self._last_prompt and not self._awaiting:
                 return ""
             self._last_prompt = stripped
+            self.prompt = stripped
             self._awaiting = False
+            self.waiting_return = False
             return text
         if not stripped:
             return text
         tail = text.rstrip("\r\n").rsplit("\n", 1)[-1].strip()
         if PROMPT_RE.match(tail):
             self._last_prompt = tail
+            self.prompt = tail
             self._awaiting = False
+            self.waiting_return = False
         return text
 
 
-def parse_input(buf, data):
-    """Split PuTTY input into actions.
+class LineEditor:
+    """IOS-style line editing on the bridge side.
 
-    Returns (remaining_buf, actions) where actions are ("command", text),
-    ("ctrl_c", "") or ("ctrl_z", ""). Control bytes are handled at once
-    instead of being glued onto the next command line, which used to
-    corrupt the session.
+    The bridge echoes typed characters itself, like a real console.
+    PuTTY local echo must be Force off: local echo is instant while
+    bridge corrections arrive later, so mid-line edits raced and the
+    screen showed a different line than the one being edited. Arrow
+    keys arrive as escape
+    sequences, which Packet Tracer does not understand, so history and
+    cursor movement live here. Tab completion and ? help are asked from
+    Packet Tracer itself, see parse_completion and parse_help.
+
+    feed() returns ordered items: ("send", text) to write to PuTTY,
+    ("command", text) on Enter, ("tab", ""), ("help", ""),
+    ("ctrl_c", "") and ("ctrl_z", "").
     """
-    buf += data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-    actions = []
-    current = bytearray()
-    # Rebuild from buf so partial lines from earlier reads are kept.
-    for byte in buf:
-        if byte == 0x03:  # Ctrl+C: discard the partial line
-            current.clear()
-            actions.append(("ctrl_c", ""))
-        elif byte == 0x1A:  # Ctrl+Z
-            current.clear()
-            actions.append(("ctrl_z", ""))
-        elif byte == 0x0A:
-            actions.append(("command", current.decode(ENC, errors="replace").strip("\x00")))
-            current.clear()
-        elif byte in (0x08, 0x7F):  # Backspace / Delete
-            if current:
-                current.pop()
-        elif byte == 0x09:  # Tab: keep, IOS may complete on submit
-            current.append(byte)
-        elif byte >= 0x20:
-            current.append(byte)
-        # Other control bytes are ignored.
-    return bytes(current), actions
+
+    def __init__(self):
+        self.prompt = ""
+        self.line = ""
+        self.pos = 0
+        self.history = []
+        self._hist_index = None
+        self._saved = ""
+        self._esc = b""        # partial escape sequence
+        self._swallow_lf = False
+
+    def redraw(self):
+        text = "\r" + self.prompt + self.line + "\x1b[K"
+        if self.pos < len(self.line):
+            text += "\x1b[D" * (len(self.line) - self.pos)
+        return text
+
+    def _set_line(self, line, pos=None):
+        self.line = line
+        self.pos = len(line) if pos is None else pos
+        return [("send", self.redraw())]
+
+    def _history_move(self, step):
+        if not self.history:
+            return [("send", "\a")]
+        if self._hist_index is None:
+            if step > 0:
+                return [("send", "\a")]
+            self._saved = self.line
+            self._hist_index = len(self.history) - 1
+        else:
+            self._hist_index += step
+            if self._hist_index < 0:
+                self._hist_index = 0
+                return [("send", "\a")]
+            if self._hist_index >= len(self.history):
+                self._hist_index = None
+                return self._set_line(self._saved)
+        return self._set_line(self.history[self._hist_index])
+
+    def apply_completion(self, completed):
+        """Replace the text before the cursor with the completed text."""
+        if completed is None:
+            return [("send", "\a" + self.redraw())]
+        tail = self.line[self.pos:]
+        if completed.endswith(" ") and tail.startswith(" "):
+            tail = tail[1:]
+        return self._set_line(completed + tail, pos=len(completed))
+
+    def feed(self, data):
+        items = []
+        data = self._esc + data
+        self._esc = b""
+        i = 0
+        while i < len(data):
+            byte = data[i]
+            i += 1
+            if self._swallow_lf:
+                self._swallow_lf = False
+                if byte == 0x0A:
+                    continue
+            if byte == 0x1B:  # escape sequence, e.g. arrow keys
+                seq, used = self._escape(data[i - 1:])
+                if seq is None:
+                    self._esc = data[i - 1:]
+                    break
+                i += used - 1
+                items += self._escape_action(seq)
+            elif byte in (0x0D, 0x0A):  # Enter
+                if byte == 0x0D:
+                    self._swallow_lf = True
+                command = self.line
+                if command.strip():
+                    self.history.append(command)
+                self.line = ""
+                self.pos = 0
+                self._hist_index = None
+                items.append(("send", "\r\n"))
+                items.append(("command", command))
+            elif byte == 0x03:  # Ctrl+C
+                self.line = ""
+                self.pos = 0
+                self._hist_index = None
+                items.append(("send", "^C"))
+                items.append(("ctrl_c", ""))
+            elif byte == 0x1A:  # Ctrl+Z
+                self.line = ""
+                self.pos = 0
+                self._hist_index = None
+                items.append(("ctrl_z", ""))
+            elif byte == 0x09:  # Tab
+                items.append(("tab", ""))
+            elif byte in (0x08, 0x7F):  # Backspace
+                items += self._backspace()
+            elif byte == 0x01:  # Ctrl+A, start of line
+                items += self._move(0)
+            elif byte == 0x05:  # Ctrl+E, end of line
+                items += self._move(len(self.line))
+            elif byte == 0x02:  # Ctrl+B, cursor left
+                items += self._move(self.pos - 1)
+            elif byte == 0x06:  # Ctrl+F, cursor right
+                items += self._move(self.pos + 1)
+            elif byte == 0x10:  # Ctrl+P, previous command
+                items += self._history_move(-1)
+            elif byte == 0x0E:  # Ctrl+N, next command
+                items += self._history_move(1)
+            elif byte == 0x15:  # Ctrl+U, clear line
+                self._hist_index = None
+                items += self._set_line("")
+            elif byte == 0x0B:  # Ctrl+K, delete to end of line
+                self.line = self.line[:self.pos]
+                items.append(("send", "\x1b[K"))
+            elif byte == 0x17:  # Ctrl+W, delete word before cursor
+                head = self.line[:self.pos].rstrip()
+                head = head[:head.rfind(" ") + 1] if " " in head else ""
+                items += self._set_line(head + self.line[self.pos:],
+                                        pos=len(head))
+            elif byte == 0x04:  # Ctrl+D, delete character at cursor
+                items += self._delete()
+            elif byte == 0x12:  # Ctrl+R, redraw line
+                items.append(("send", "\r\n" + self.prompt + self.line))
+                if self.pos < len(self.line):
+                    items.append(("send",
+                                  "\x1b[D" * (len(self.line) - self.pos)))
+            elif byte == 0x0C:  # Ctrl+L, clear screen, redraw line
+                items.append(("send", "\x1b[2J\x1b[H" + self.prompt
+                              + self.line))
+                if self.pos < len(self.line):
+                    items.append(("send",
+                                  "\x1b[D" * (len(self.line) - self.pos)))
+            elif byte == 0x3F:  # ? asks IOS for help, it is never typed
+                items.append(("help", ""))
+            elif 0x20 <= byte <= 0x7E:
+                char = chr(byte)
+                tail = self.line[self.pos:]
+                self.line = self.line[:self.pos] + char + tail
+                self.pos += 1
+                self._hist_index = None
+                if tail:
+                    items.append(("send", char + tail
+                                  + "\x1b[D" * len(tail)))
+                else:
+                    items.append(("send", char))
+            # Other control bytes are ignored.
+        return items
+
+    def _move(self, pos):
+        pos = max(0, min(pos, len(self.line)))
+        if pos == self.pos:
+            return [("send", "\a")]
+        step = pos - self.pos
+        self.pos = pos
+        return [("send", ("\x1b[C" if step > 0 else "\x1b[D") * abs(step))]
+
+    def _backspace(self):
+        if self.pos == 0:
+            return [("send", "\a")]
+        tail = self.line[self.pos:]
+        self.line = self.line[:self.pos - 1] + tail
+        self.pos -= 1
+        self._hist_index = None
+        return [("send", "\x08" + tail + " "
+                 + "\x1b[D" * (len(tail) + 1))]
+
+    def _delete(self):
+        if self.pos >= len(self.line):
+            return [("send", "\a")]
+        tail = self.line[self.pos + 1:]
+        self.line = self.line[:self.pos] + tail
+        self._hist_index = None
+        return [("send", tail + " " + "\x1b[D" * (len(tail) + 1))]
+
+    @staticmethod
+    def _escape(data):
+        """Parse one escape sequence. Returns (name, bytes used).
+
+        (None, 0) means the sequence is incomplete, wait for more bytes.
+        """
+        if len(data) < 2:
+            return None, 0
+        if data[1:2] == b"O":  # SS3: ESC O A/B/C/D/H/F
+            if len(data) < 3:
+                return None, 0
+            names = {0x41: "up", 0x42: "down", 0x43: "right",
+                     0x44: "left", 0x48: "home", 0x46: "end"}
+            return names.get(data[2], "ignore"), 3
+        if data[1:2] != b"[":
+            return "ignore", 2
+        j = 2
+        while j < len(data) and 0x30 <= data[j] <= 0x3F:
+            j += 1
+        if j >= len(data):
+            return None, 0
+        params = data[2:j].decode("ascii", errors="replace")
+        final = chr(data[j])
+        names = {"A": "up", "B": "down", "C": "right", "D": "left",
+                 "H": "home", "F": "end"}
+        if final in names:
+            if params.endswith(";5") and final in "CD":
+                return "word-" + names[final], j + 1
+            return names[final], j + 1
+        if final == "~":
+            names = {"1": "home", "2": "ignore", "3": "delete",
+                     "4": "end", "5": "ignore", "6": "ignore",
+                     "7": "home", "8": "end"}
+            return names.get(params.split(";")[0], "ignore"), j + 1
+        return "ignore", j + 1
+
+    def _escape_action(self, name):
+        if name == "up":
+            return self._history_move(-1)
+        if name == "down":
+            return self._history_move(1)
+        if name == "left":
+            return self._move(self.pos - 1)
+        if name == "right":
+            return self._move(self.pos + 1)
+        if name == "home":
+            return self._move(0)
+        if name == "end":
+            return self._move(len(self.line))
+        if name == "delete":
+            return self._delete()
+        if name in ("word-left", "word-right"):
+            head = self.line[:self.pos].rstrip()
+            if name == "word-left":
+                target = head.rfind(" ") + 1 if " " in head else 0
+            else:
+                rest = self.line[self.pos:].lstrip()
+                skipped = len(self.line[self.pos:]) - len(rest)
+                space = rest.find(" ")
+                target = self.pos + skipped + (space if space >= 0
+                                                else len(rest))
+            return self._move(target)
+        return []
+
+
+def parse_completion(captured, prompt):
+    """Completed line from a Packet Tracer Tab query, or None.
+
+    Packet Tracer answers Tab by redrawing prompt and completed line,
+    e.g. "\\nRouter>show " for the typed text "sh".
+    """
+    if not prompt:
+        return None
+    index = captured.rfind(prompt)
+    if index < 0:
+        return None
+    return captured[index + len(prompt):].split("\n")[0].rstrip("\r")
+
+
+def parse_help(captured, prompt, prefix):
+    """Help text from a Packet Tracer ? query, without pager markers."""
+    text = captured.replace(" --More-- ", "\n").replace("--More--", "")
+    redraw = "\n" + prompt + prefix
+    if redraw in text:
+        text = text[:text.rfind(redraw)]
+    if "\n" in text:
+        text = text.split("\n", 1)[1]
+    return text.strip("\n")
 
 
 class PTMP:
@@ -184,6 +526,25 @@ class PTMP:
         self.on_output = None  # callback(str) for TerminalLine outputWritten
         self.pending = {}  # msg_id -> [event, result_parts]
         self.reader_started = False
+        self.send_lock = threading.Lock()
+        self.closed = threading.Event()
+
+    def _send(self, fields):
+        # The reader thread answers keep-alives while the session thread
+        # sends calls. Lock so two frames never interleave on the wire.
+        with self.send_lock:
+            self.sock.sendall(encode_frame(fields))
+
+    def close(self):
+        self.closed.set()
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
 
     def _frame(self):
         while b"\0" not in self.buf:
@@ -212,14 +573,19 @@ class PTMP:
             if self.on_output:
                 self.on_output(parts[6])
         elif kind == "6":  # keep-alive
-            _send(self.sock, [6])
+            self._send([6])
 
     def _reader(self):
         try:
             while True:
                 self._dispatch(self._frame())
         except Exception:
-            for slot in self.pending.values():
+            pass
+        finally:
+            # Wake every waiting call and tell the session loop at once,
+            # instead of leaving PuTTY hanging until the next command.
+            self.closed.set()
+            for slot in list(self.pending.values()):
                 slot[0].set()
             self.pending.clear()
 
@@ -230,23 +596,31 @@ class PTMP:
             threading.Thread(target=self._reader, daemon=True).start()
 
     def connect(self):
-        _send(self.sock, [0, "PTMP", "1", "{" + str(uuid.uuid4()) + "}",
+        self._send([0, "PTMP", "1", "{" + str(uuid.uuid4()) + "}",
                           "1", "1", "1", "1", time.strftime("%Y%m%d%H%M%S"),
                           "60", ":PTVER8.0.0.0000"])
         reply = self._frame()
         if not reply or len(reply) < 2 or reply[1] != "PTMP":
             raise RuntimeError(f"PTMP negotiation failed: {reply!r}")
-        _send(self.sock, [2, self.app_id])
+        self._send([2, self.app_id])
         self._frame()  # auth challenge
-        _send(self.sock, [4, self.app_id, self.app_key, ""])
+        self._send([4, self.app_id, self.app_key, ""])
         status = self._frame()
         if len(status) < 2 or status[1].lower() != "true":
-            raise RuntimeError("PTMP authentication failed. Check that the "
-                               "APP_KEY in config.local.json matches the key "
-                               "in the registered ExApp.")
+            raise AuthError("PTMP authentication failed. The registered "
+                               "ExApp key does not match config.local.json. "
+                               "Remove the old ExApp in Packet Tracer "
+                               "(Extensions, IPC, Configure Apps), register "
+                               "extensions/chasertty.pta from this same "
+                               "folder, then reconnect. If you just ran "
+                               "setup in a new folder, close any old bridge "
+                               "window first, it still holds the port with "
+                               "the old key.")
 
     def call(self, chain):
         """chain: list of (method, [(type_code, value), ...]). Returns value fields."""
+        if self.closed.is_set():
+            raise EOFError("Packet Tracer closed the connection")
         with self.lock:
             mid = self.mid
             self.mid += 1
@@ -258,8 +632,9 @@ class PTMP:
                 fields.append(0)
             slot = [threading.Event(), None]
             self.pending[mid] = slot
-            _send(self.sock, fields)
+            self._send(fields)
         if not slot[0].wait(30):
+            self.pending.pop(mid, None)
             raise TimeoutError("IPC call timed out")
         parts = slot[1]
         if parts is None:
@@ -269,78 +644,392 @@ class PTMP:
         return parts[2:]
 
     def subscribe_output(self, class_name, object_uuid):
-        _send(self.sock, [104, class_name, object_uuid, "outputWritten", "true"])
+        self._send([104, class_name, object_uuid, "outputWritten", "true"])
 
 
 def device_line(index):
     return [("network", []), ("getDeviceAt", [(4, index)]), ("getCommandLine", [])]
 
 
-def handle_client(client, device_index, app_id, app_key):
-    pt = PTMP(app_id, app_key)
-    try:
-        pt.connect()
-        pt.start_reader()
-        line = device_line(device_index)
-        name = pt.call([("network", []), ("getDeviceAt", [(4, device_index)]),
-                        ("getName", [])])[-1]
-        prompt = pt.call(line + [("getPrompt", [])])[-1]
-        line_uuid = pt.call(line + [("getObjectUuid", [])])[-1]
+def _open_device(pt, device_index):
+    """Authenticate, subscribe to output, return (name, prompt, line)."""
+    pt.connect()
+    pt.start_reader()
+    line = device_line(device_index)
+    name = pt.call([("network", []), ("getDeviceAt", [(4, device_index)]),
+                    ("getName", [])])[-1]
+    if not name:
+        raise RuntimeError(f"no device at index {device_index} yet")
+    prompt = pt.call(line + [("getPrompt", [])])[-1]
+    line_uuid = pt.call(line + [("getObjectUuid", [])])[-1]
+    pt.subscribe_output("TerminalLine", line_uuid)
+    return name, prompt, line
 
-        out_filter = OutputFilter()
 
-        def forward(text):
-            cleaned = out_filter.feed(text)
-            if not cleaned:
+def handle_client(client, device_index, app_id, app_key,
+                  pt_host=PT_HOST, pt_port=PT_PORT,
+                  reconnect_delay=1.0, max_delay=5.0,
+                  error_hold=120.0):
+    """Serve one PuTTY session, reconnecting to Packet Tracer as needed.
+
+    Closing Packet Tracer, or connecting PuTTY before it is open, no
+    longer kills the session. The bridge keeps the PuTTY connection,
+    says what it is waiting for, and reconnects on its own when Packet
+    Tracer is back. Commands typed while disconnected are queued and
+    sent after reconnect, in order. A command that was being sent when
+    the connection dropped is not resent, so a config command can never
+    run twice. A wrong APP_KEY is reported and the session ends, since
+    retrying cannot fix it. A fatal error stays on screen until Enter
+    is pressed, because PuTTY closes its window on a clean exit and
+    the message would never be read. Every session end is logged with
+    its reason.
+
+    Line editing, arrow-key history and cursor movement run in the
+    bridge, see LineEditor. Tab completion and ? help are asked from
+    Packet Tracer itself: the typed text plus Tab or ? is sent with
+    enterChar, the answer is captured instead of shown, the device
+    line is cleared with Ctrl+C, and the result is drawn in PuTTY.
+    """
+    incoming = queue.Queue(maxsize=200)  # raw PuTTY bytes, None at end
+    client_dead = threading.Event()
+    send_lock = threading.Lock()
+    editor = LineEditor()
+    pending = collections.deque()  # commands waiting for a prompt
+    end_reason = "PuTTY disconnected"
+    capture = {"active": False, "buf": "", "last": 0.0}
+
+    def log(message):
+        print(f"[ChaserTTY] {message}", flush=True)
+
+    def send_client(text):
+        with send_lock:
+            client.sendall(text.encode(ENC))
+
+    def safe_send(text):
+        """Send to PuTTY, log instead of raising when it is already gone."""
+        try:
+            send_client(text)
+            return True
+        except OSError as exc:
+            log(f"could not send to PuTTY: {exc}")
+            client_dead.set()
+            return False
+
+    def hold_error(message):
+        """Show a fatal error and keep the session open until Enter.
+
+        Closing at once hides the message: PuTTY exits cleanly and its
+        window closes before the text can be read.
+        """
+        log(f"client error: {message}")
+        if not safe_send(f"\r\n[ChaserTTY error] {message}\r\n"
+                         "Press Enter to close this session.\r\n"):
+            return
+        deadline = time.monotonic() + error_hold
+        while not client_dead.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 return
             try:
-                client.sendall(cleaned.replace("\r\n", "\n").replace("\n", "\r\n").encode(ENC))
-            except OSError:
-                pass
+                data = incoming.get(timeout=min(remaining, 0.25))
+            except queue.Empty:
+                continue
+            if data is None or b"\r" in data or b"\n" in data:
+                return
 
-        pt.on_output = forward
-        pt.subscribe_output("TerminalLine", line_uuid)
-
-        client.sendall(f"ChaserTTY bridge connected to {name} (Packet Tracer IPC)\r\n".encode())
-        if prompt:
-            client.sendall(prompt.encode())
-
-        buf = b""
-        while True:
-            data = client.recv(4096)
-            if not data:
-                break
-            buf, actions = parse_input(buf, data)
-            for kind, command in actions:
-                if kind == "command":
-                    out_filter.expect_echo(command)
-                    # Type code 8 (string) is required; 9 (QString) is rejected.
-                    pt.call(line + [("enterCommand", [(8, command)])])
-                elif kind in ("ctrl_c", "ctrl_z"):
-                    # enterChar(byte, SpecialChar): byte type code 1, enum
-                    # type code 4. Verified against Packet Tracer 9.0.1.
-                    code = 3 if kind == "ctrl_c" else 26
-                    out_filter.expect_echo("")
-                    try:
-                        pt.call(line + [("enterChar", [(1, code), (4, 0)])])
-                    except Exception:
-                        fallback = "" if kind == "ctrl_c" else "end"
-                        pt.call(line + [("enterCommand", [(8, fallback)])])
-    except Exception as exc:  # noqa: BLE001
+    def read_client():
         try:
-            client.sendall(f"\r\n[ChaserTTY error] {exc}\r\n".encode())
+            while True:
+                data = client.recv(4096)
+                if not data:
+                    break
+                incoming.put(data)
         except OSError:
             pass
-        print(f"[ChaserTTY] client error: {exc}", flush=True)
+        finally:
+            client_dead.set()
+            incoming.put(None)
+
+    threading.Thread(target=read_client, daemon=True).start()
+
+    pt = None
+    line = None
+    out_filter = OutputFilter()
+    delay = reconnect_delay
+    ever_connected = False
+    waiting_announced = False
+    last_wait_reason = ""
+    retry_at = 0.0
+
+    def forward(text):
+        if capture["active"]:
+            capture["buf"] += text
+            capture["last"] = time.monotonic()
+            return
+        was_busy = out_filter.busy
+        cleaned = out_filter.feed(text)
+        if out_filter.waiting_return:
+            editor.prompt = ""  # logged out, no prompt to redraw
+        elif out_filter.prompt:
+            editor.prompt = out_filter.prompt
+        if not cleaned:
+            return
+        if not was_busy and not out_filter.pager_active \
+                and cleaned.strip() \
+                and not cleaned.rstrip("\r\n").endswith(editor.prompt):
+            # Async output while idle, e.g. a syslog line. Print it on
+            # its own line, then redraw prompt and the typed line.
+            cleaned = "\r\n" + cleaned.lstrip("\r\n")
+            if not cleaned.endswith("\n"):
+                cleaned += "\n"
+            cleaned += editor.prompt + editor.line
+            if editor.pos < len(editor.line):
+                cleaned += "\x1b[D" * (len(editor.line) - editor.pos)
+        try:
+            send_client(cleaned.replace("\r\n", "\n").replace("\n", "\r\n"))
+        except OSError as exc:
+            log(f"could not send output to PuTTY: {exc}")
+            client_dead.set()
+
+    def enter_char(byte):
+        # enterChar(byte, SpecialChar): byte type code 1, enum type
+        # code 4. Verified on Packet Tracer 9.0.1.
+        pt.call(line + [("enterChar", [(1, byte), (4, 0)])])
+
+    def send_command(command):
+        out_filter.expect_echo(command)
+        # Type code 8 (string) is required; 9 is rejected.
+        pt.call(line + [("enterCommand", [(8, command)])])
+
+    def wait_quiet(quiet=0.12, timeout=2.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if capture["buf"] and \
+                    time.monotonic() - capture["last"] >= quiet:
+                return
+            time.sleep(0.01)
+
+    def query_device(prefix, key):
+        """Ask Packet Tracer to complete prefix (Tab) or explain it (?).
+
+        Returns the captured output. The device line is cleared again
+        before returning, so the next command starts empty.
+        """
+        capture["buf"] = ""
+        capture["last"] = time.monotonic()
+        capture["active"] = True
+        try:
+            for byte in prefix.encode(ENC) + key:
+                enter_char(byte)
+            wait_quiet()
+            if key == b"?":
+                # Help can page. Walk the pages, collecting all of it,
+                # until the prompt and typed text are redrawn.
+                pages = 0
+                redraw = "\n" + editor.prompt + prefix
+                while "--More--" in capture["buf"] and \
+                        redraw not in capture["buf"] and pages < 20:
+                    pages += 1
+                    enter_char(32)
+                    wait_quiet()
+            captured = capture["buf"]
+            # Clear the device line. Twice: the first Ctrl+C can land
+            # in the pager and only return to the typed line.
+            for _ in range(2):
+                capture["buf"] = ""
+                capture["last"] = time.monotonic()
+                enter_char(3)
+                wait_quiet(quiet=0.08, timeout=1.0)
+            return captured
+        finally:
+            capture["active"] = False
+            capture["buf"] = ""
+
+    def do_tab():
+        prefix = editor.line[:editor.pos]
+        if pt is None or out_filter.busy or not prefix.strip():
+            safe_send("\a" + editor.redraw())
+            return
+        captured = query_device(prefix, b"\t")
+        completed = parse_completion(captured, editor.prompt)
+        for _, text in editor.apply_completion(completed):
+            safe_send(text)
+
+    def do_help():
+        prefix = editor.line[:editor.pos]
+        if pt is None or out_filter.busy:
+            safe_send("\a" + editor.redraw())
+            return
+        captured = query_device(prefix, b"?")
+        help_text = parse_help(captured, editor.prompt, prefix)
+        if help_text:
+            safe_send("\r\n" + help_text.replace("\n", "\r\n") + "\r\n")
+        safe_send(editor.redraw())
+
+    def process_items(items):
+        for kind, value in items:
+            if kind == "send":
+                safe_send(value)
+            elif kind == "command":
+                pending.append(value)
+            elif kind == "tab":
+                do_tab()
+            elif kind == "help":
+                do_help()
+            elif kind == "ctrl_c":
+                pending.clear()
+                if pt is not None:
+                    out_filter.expect_echo("")
+                    enter_char(3)
+            elif kind == "ctrl_z":
+                if pt is not None and not out_filter.busy:
+                    out_filter.expect_echo("")
+                    enter_char(26)
+
+    def process_input(data):
+        if pt is not None and out_filter.pager_active:
+            # The pager owns the keyboard: Space pages, Enter shows one
+            # more line, q quits, Ctrl+C interrupts. Rest is ignored,
+            # like a real IOS pager.
+            for byte in data:
+                if byte in (32, 13, 113, 3):
+                    out_filter.expect_echo("")
+                    enter_char(byte)
+                elif byte == 10:
+                    out_filter.expect_echo("")
+                    enter_char(13)
+            return
+        process_items(editor.feed(data))
+
+    wake_echo = False  # queued command still needs its echo after wake
+
+    def flush_pending():
+        nonlocal wake_echo
+        while pending and pt is not None and not out_filter.pager_active:
+            if out_filter.waiting_return:
+                # Logged out at Press RETURN. Only a key press wakes
+                # the console, enterCommand does nothing there. An
+                # empty Enter is the wake itself; a typed command
+                # stays queued and runs once the prompt is back.
+                out_filter.waiting_return = False
+                out_filter.expect_echo("")
+                enter_char(13)
+                if not pending[0].strip():
+                    pending.popleft()
+                else:
+                    wake_echo = True
+                break
+            if out_filter.busy and not out_filter.waiting_input:
+                break
+            command = pending.popleft()
+            if wake_echo:
+                # The command was typed at the logout screen, before
+                # the prompt came back. Echo it after the prompt like
+                # a real console, else the next prompt lands on the
+                # same line: Router>Router#
+                wake_echo = False
+                safe_send(command + "\r\n")
+            send_command(command)
+
+    try:
+        while not client_dead.is_set():
+            if pt is not None and pt.closed.is_set():
+                log("Packet Tracer closed the IPC connection, "
+                    "waiting to reconnect")
+                pt.close()
+                pt = None
+                retry_at = 0.0
+            if pt is None and time.monotonic() >= retry_at:
+                out_filter = OutputFilter()
+                try:
+                    candidate = PTMP(app_id, app_key, host=pt_host,
+                                     port=pt_port)
+                    # Set before subscribing so no output is lost.
+                    candidate.on_output = forward
+                    name, prompt, line = _open_device(candidate,
+                                                      device_index)
+                except AuthError as exc:
+                    end_reason = f"authentication failed: {exc}"
+                    hold_error(str(exc))
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    try:
+                        candidate.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if str(exc) != last_wait_reason:
+                        log(f"waiting for Packet Tracer: {exc}")
+                        last_wait_reason = str(exc)
+                    if not waiting_announced:
+                        if ever_connected:
+                            safe_send("\r\n[ChaserTTY] Packet Tracer "
+                                      "disconnected. Waiting to "
+                                      "reconnect. Commands you type now "
+                                      "are queued.\r\n")
+                        else:
+                            safe_send("[ChaserTTY] Waiting for Packet "
+                                      "Tracer. Open Packet Tracer and "
+                                      "your topology, this session "
+                                      "connects on its own.\r\n")
+                        waiting_announced = True
+                    retry_at = time.monotonic() + delay
+                    delay = min(delay * 2, max_delay)
+                else:
+                    pt = candidate
+                    delay = reconnect_delay
+                    waiting_announced = False
+                    last_wait_reason = ""
+                    out_filter.prompt = prompt
+                    out_filter._last_prompt = prompt
+                    editor.prompt = prompt
+                    verb = "reconnected to" if ever_connected \
+                        else "connected to"
+                    if not safe_send(f"ChaserTTY {__version__} {verb} "
+                                     f"{name} (Packet Tracer IPC)\r\n"):
+                        end_reason = "PuTTY disconnected before the banner"
+                        return
+                    if prompt:
+                        safe_send(prompt)
+                        if editor.line:
+                            safe_send(editor.line)
+                    ever_connected = True
+                    log(f"{verb} {name}")
+            try:
+                data = incoming.get(timeout=0.1)
+            except queue.Empty:
+                data = b""
+            if data is None:
+                if not ever_connected:
+                    end_reason = ("PuTTY disconnected while waiting "
+                                  "for Packet Tracer")
+                return
+            try:
+                if data:
+                    process_input(data)
+                flush_pending()
+            except Exception as exc:  # noqa: BLE001
+                log(f"connection lost: {exc}")
+                if pt is not None:
+                    pt.close()
+                    pt = None
+                retry_at = 0.0
+    except Exception as exc:  # noqa: BLE001
+        end_reason = f"unexpected error: {exc}"
+        hold_error(f"Unexpected bridge error: {exc}")
     finally:
+        if pt is not None:
+            pt.close()
+        # Shutdown before close: a plain close can leave the reader
+        # thread blocked in recv and PuTTY never sees the session end.
+        try:
+            client.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         try:
             client.close()
         except OSError:
             pass
-        try:
-            pt.sock.close()
-        except OSError:
-            pass
+        log(f"session ended: {end_reason}")
 
 
 def main(argv=None):
@@ -348,20 +1037,33 @@ def main(argv=None):
     parser.add_argument("--device-index", type=int, default=1,
                         help="device index in the topology (Router0 is 1 in the test lab)")
     parser.add_argument("--port", type=int, default=2323)
+    parser.add_argument("--version", action="version",
+                        version=f"ChaserTTY {__version__}")
     args = parser.parse_args(argv)
 
-    app_id, app_key = load_config()
+    try:
+        app_id, app_key = load_config()
+    except (OSError, ValueError) as exc:
+        sys.exit(f"[ChaserTTY] Could not read the config file: {exc}. "
+                 "Run: python tools/setup.py --force")
     if not app_key:
         sys.exit("[ChaserTTY] No APP_KEY found. Run: python tools/setup.py")
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind(("127.0.0.1", args.port))
+    try:
+        server.bind(("127.0.0.1", args.port))
+    except OSError as exc:
+        sys.exit(f"[ChaserTTY] Cannot listen on 127.0.0.1:{args.port}: {exc}. "
+                 "An older bridge window is probably still running and "
+                 "holds the port with its old key. Close it first, then "
+                 "run start_chasertty.bat from the same folder as setup.")
     server.listen(5)
     print(f"[ChaserTTY] listening on 127.0.0.1:{args.port} -> device index {args.device_index}",
           flush=True)
     print("[ChaserTTY] PuTTY: Raw, 127.0.0.1, port "
-          f"{args.port}. Ctrl+C to stop.", flush=True)
+          f"{args.port}. Local echo Force off, local line editing "
+          "Force off. Ctrl+C to stop.", flush=True)
     try:
         while True:
             client, addr = server.accept()

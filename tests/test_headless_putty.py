@@ -1,0 +1,577 @@
+"""Headless PuTTY harness: fake IOS + terminal emulator.
+
+The socket tests in test_bridge.py read raw bytes. They cannot see what
+a PuTTY window actually shows, because the window keeps a scrollback
+and the cursor moves. This harness feeds bridge output into a terminal
+emulator and scenarios assert on the final screen plus scrollback,
+exactly what the user would read and copy. PuTTY local echo is Force
+off, the bridge echoes like a real console.
+"""
+import os
+import socket
+import sys
+import threading
+import time
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+import chasertty_bridge as bridge  # noqa: E402
+
+
+class Terminal:
+    """Small VT emulator: grid, scrollback, cursor, ESC[K/D/C/2J/H."""
+
+    def __init__(self, rows=24, cols=80):
+        self.rows, self.cols = rows, cols
+        self.grid = [[" "] * cols for _ in range(rows)]
+        self.scrollback = []
+        self.r = self.c = 0
+        self._esc = ""
+
+    def feed(self, text):
+        for char in text:
+            if self._esc:
+                self._esc += char
+                if char.isalpha() or char == "~":
+                    self._escape(self._esc)
+                    self._esc = ""
+                continue
+            if char == "\x1b":
+                self._esc = char
+            elif char == "\r":
+                self.c = 0
+            elif char == "\n":
+                self._newline()
+            elif char == "\x08":
+                self.c = max(0, self.c - 1)
+            elif char == "\x07":
+                pass
+            elif char == "\t":
+                self.c = min(self.cols - 1, (self.c // 8 + 1) * 8)
+            elif char >= " ":
+                if self.c >= self.cols:
+                    self.c = 0
+                    self._newline()
+                self.grid[self.r][self.c] = char
+                self.c += 1
+
+    def _newline(self):
+        if self.r == self.rows - 1:
+            self.scrollback.append("".join(self.grid[0]).rstrip())
+            self.grid.pop(0)
+            self.grid.append([" "] * self.cols)
+        else:
+            self.r += 1
+        self.c = 0
+
+    def _escape(self, seq):
+        body = seq[1:]
+        if not body.startswith("["):
+            return
+        final = body[-1]
+        params = body[1:-1]
+        count = int(params) if params.isdigit() else 1
+        if final == "K":
+            for col in range(self.c, self.cols):
+                self.grid[self.r][col] = " "
+        elif final == "D":
+            self.c = max(0, self.c - count)
+        elif final == "C":
+            self.c = min(self.cols - 1, self.c + count)
+        elif final == "J":
+            self.grid = [[" "] * self.cols for _ in range(self.rows)]
+            self.r = self.c = 0
+        elif final == "H":
+            self.r = self.c = 0
+
+    def screen(self):
+        lines = ["".join(row).rstrip() for row in self.grid]
+        while lines and not lines[-1]:
+            lines.pop()
+        return "\n".join(lines)
+
+    def full_text(self):
+        return "\n".join(self.scrollback + [self.screen()])
+
+    def cursor_line(self):
+        return "".join(self.grid[self.r]).rstrip()
+
+
+def putty_local_echo(term, data):
+    """Echo typed bytes the way PuTTY Raw with local echo on does."""
+    i = 0
+    while i < len(data):
+        byte = data[i]
+        i += 1
+        if byte == 0x1B:  # escape sequence, PuTTY echoes nothing
+            if i < len(data) and data[i] in (0x5B, 0x4F):  # [ or O
+                i += 1
+                while i < len(data) and not (0x40 <= data[i] <= 0x7E):
+                    i += 1
+                i += 1
+            continue
+        if byte == 0x0D:  # Enter
+            term.feed("\r\n")
+        elif byte in (0x08, 0x7F):  # Backspace erases one cell
+            term.feed("\x08 \x08")
+        elif byte == 0x09:  # Tab moves to the next tab stop
+            term.feed("\t")
+        elif byte == 0x03:
+            term.feed("^C")
+        elif byte == 0x1A:
+            term.feed("^Z")
+        elif 0x20 <= byte <= 0x7E:
+            term.feed(chr(byte))
+        # Escape sequences and other controls echo nothing.
+
+
+VERSION_PAGE_1 = "\n".join(
+    [f"Cisco IOS Software, line {i}" for i in range(1, 10)])
+VERSION_PAGE_2 = "\n".join(
+    [f"Processor board line {i}" for i in range(1, 10)])
+
+
+class FakeIOS:
+    """PTMP server with IOS modes, paging, and realistic chunking."""
+
+    def __init__(self, marker_split=None):
+        self.marker_split = marker_split  # None, "early", "late"
+        self.mode = "user"  # user, priv, config
+        self.commands = []
+        self.line_text = ""
+        self.pager_page = 0
+        self.connections = 0
+        self.current = None
+        self.listener = None
+        self.port = None
+
+    @property
+    def prompt(self):
+        return {"user": "Router>", "priv": "Router#",
+                "config": "Router(config)#", "logout": ""}[self.mode]
+
+    def start(self):
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.listener.bind(("127.0.0.1", self.port or 0))
+        self.listener.listen(5)
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def stop(self):
+        for sock in (self.listener, self.current):
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                sock.close()
+        self.listener = self.current = None
+
+    def _accept(self):
+        while self.listener is not None:
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                return
+            self.connections += 1
+            self.current = conn
+            threading.Thread(target=self._serve, args=(conn,),
+                             daemon=True).start()
+
+    def _read_frame(self, conn, buf):
+        while b"\0" not in buf:
+            data = conn.recv(65536)
+            if not data:
+                raise EOFError
+            buf += data
+        head, buf = buf.split(b"\0", 1)
+        length = int(head)
+        while len(buf) < length:
+            data = conn.recv(65536)
+            if not data:
+                raise EOFError
+            buf += data
+        return bridge.decode_payload(buf[:length]), buf[length:]
+
+    def _output(self, conn, text):
+        conn.sendall(bridge.encode_frame(
+            [103, 0, 0, 0, "outputWritten", 0, text]))
+
+    def _marker(self, conn):
+        if self.marker_split == "early":
+            self._output(conn, " --")
+            time.sleep(0.02)
+            self._output(conn, "More-- ")
+        elif self.marker_split == "late":
+            self._output(conn, " --More-")
+            time.sleep(0.02)
+            self._output(conn, "- ")
+        else:
+            self._output(conn, " --More-- ")
+
+    def _command(self, conn, command):
+        self.commands.append(command)
+        cmd = command.strip()
+        if self.mode == "logout":
+            return  # logged out: commands do nothing, RETURN wakes it
+        if cmd == "show version":
+            self.pager_page = 1
+            self._output(conn, f"{command}\n{VERSION_PAGE_1}\n")
+            self._marker(conn)
+        elif cmd == "enable":
+            self.mode = "priv"
+            self._output(conn, f"{command}\n{self.prompt}")
+        elif cmd == "disable":
+            self.mode = "user"
+            self._output(conn, f"{command}\n{self.prompt}")
+        elif cmd == "exit" and self.mode == "config":
+            self.mode = "priv"
+            self._output(conn, f"{command}\n{self.prompt}")
+        elif cmd == "exit":
+            # Real console logout: no prompt until RETURN is pressed.
+            # enterCommand cannot wake it, only a key press can.
+            self.mode = "logout"
+            self._output(conn, f"{command}\n\n\nRouter con0 is now "
+                               f"available\n\n\nPress RETURN to get "
+                               f"started.\n\n\n")
+        elif cmd in ("configure terminal", "conf t"):
+            self.mode = "config"
+            self._output(conn, f"{command}\nEnter configuration commands, "
+                               f"one per line.  End with CNTL/Z.\n{self.prompt}")
+        elif cmd == "show clock":
+            self._output(conn, f"{command}\n*05:44:00 UTC Thu Dec 24 2026\n"
+                               f"{self.prompt}")
+        elif cmd == "":
+            self._output(conn, f"\n{self.prompt}")
+        else:
+            self._output(conn, f"{command}\n% Invalid input detected\n"
+                               f"{self.prompt}")
+
+    def _enter_char(self, conn, byte):
+        if self.mode == "logout":
+            if byte in (13, 10):
+                self.mode = "user"
+                self._output(conn, f"\n{self.prompt}")
+            return
+        if self.pager_page:
+            if byte == 32:  # Space: lone newline chunk, then next page
+                self._output(conn, "\n")
+                if self.pager_page == 1:
+                    self.pager_page = 2
+                    self._output(conn, f"{VERSION_PAGE_2}\n")
+                    self._marker(conn)
+                else:
+                    self.pager_page = 0
+                    self._output(conn, f"Configuration register is 0x2102\n"
+                                       f"{self.prompt}")
+            elif byte in (113, 3):  # q or Ctrl+C quits the pager
+                self.pager_page = 0
+                self._output(conn, f"\n{self.prompt}")
+            return
+        if byte == 9:  # Tab completion redraws prompt and line
+            completed = {"sh": "show ", "en": "enable ",
+                         "show cl": "show clock "}.get(
+                             self.line_text, self.line_text)
+            self.line_text = completed
+            self._output(conn, f"\n{self.prompt}{completed}")
+        elif byte == 0x3F:  # ? help, then redraw
+            self._output(conn, f"?\n  clock  Display the system clock\n"
+                               f"  version  System hardware and software\n"
+                               f"{self.prompt}{self.line_text}")
+        elif byte == 3:  # Ctrl+C
+            self.line_text = ""
+            self._output(conn, f"\n{self.prompt}")
+        elif byte == 26:  # Ctrl+Z leaves config mode, syslog follows
+            if self.mode == "config":
+                self.mode = "priv"
+                self._output(conn, "^Z\nRouter#\n%SYS-5-CONFIG_I: "
+                                   "Configured from console by console\n")
+            else:
+                self._output(conn, f"\n{self.prompt}")
+        elif 0x20 <= byte <= 0x7E:
+            self.line_text += chr(byte)
+            self._output(conn, chr(byte))
+
+    def _serve(self, conn):
+        buf = b""
+        try:
+            while True:
+                fields, buf = self._read_frame(conn, buf)
+                kind = fields[0]
+                if kind == "0":
+                    conn.sendall(bridge.encode_frame([1, "PTMP"]))
+                elif kind == "2":
+                    conn.sendall(bridge.encode_frame([3, "challenge"]))
+                elif kind == "4":
+                    conn.sendall(bridge.encode_frame([5, "true"]))
+                elif kind == "100":
+                    mid = fields[1]
+                    if "getName" in fields:
+                        value = "Router0"
+                    elif "getPrompt" in fields:
+                        value = self.prompt
+                    elif "getObjectUuid" in fields:
+                        value = "uuid-1"
+                    else:
+                        value = ""
+                    conn.sendall(bridge.encode_frame([102, mid, value]))
+                    if "enterCommand" in fields:
+                        command = fields[fields.index("enterCommand") + 2]
+                        self._command(conn, command)
+                    elif "enterChar" in fields:
+                        byte = int(fields[fields.index("enterChar") + 2])
+                        self._enter_char(conn, byte)
+        except (EOFError, OSError):
+            pass
+
+
+class PuttySession:
+    """One bridge session driven through the terminal emulator."""
+
+    def __init__(self, fake):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        self.sock = socket.create_connection(listener.getsockname(),
+                                             timeout=10)
+        accepted, _ = listener.accept()
+        listener.close()
+        self.term = Terminal()
+        self._lock = threading.Lock()
+        threading.Thread(target=self._pump, daemon=True).start()
+        threading.Thread(
+            target=bridge.handle_client,
+            args=(accepted, 1, "net.chasertty.bridge", "test-key"),
+            kwargs={"pt_port": fake.port, "reconnect_delay": 0.05,
+                    "max_delay": 0.1},
+            daemon=True).start()
+
+    def _pump(self):
+        try:
+            while True:
+                data = self.sock.recv(65536)
+                if not data:
+                    return
+                with self._lock:
+                    self.term.feed(data.decode("utf-8", errors="replace"))
+        except OSError:
+            pass
+
+    def type(self, data):
+        if isinstance(data, str):
+            data = data.encode()
+        self.sock.sendall(data)
+
+    def wait_screen(self, needle, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._lock:
+                if needle in self.term.full_text():
+                    return True
+            time.sleep(0.02)
+        return False
+
+    def settle(self, seconds=0.4):
+        time.sleep(seconds)
+
+    def screen(self):
+        with self._lock:
+            return self.term.screen()
+
+    def full_text(self):
+        with self._lock:
+            return self.term.full_text()
+
+    def cursor_line(self):
+        with self._lock:
+            return self.term.cursor_line()
+
+    def close(self):
+        self.sock.close()
+
+
+class HeadlessPuttyTest(unittest.TestCase):
+    def setUp(self):
+        self.fake = FakeIOS()
+        self.fake.start()
+        self.putty = PuttySession(self.fake)
+        self.assertTrue(self.putty.wait_screen("connected to Router0"))
+        self.putty.settle(0.2)
+
+    def tearDown(self):
+        self.putty.close()
+        self.fake.stop()
+
+    def test_enable_exit_logout_return_prompt(self):
+        self.putty.type("enable\r")
+        self.assertTrue(self.putty.wait_screen("Router#"))
+        self.putty.settle()
+        self.assertEqual(self.putty.cursor_line(), "Router#")
+        self.putty.type("exit\r")
+        self.assertTrue(self.putty.wait_screen("Press RETURN to get "
+                                               "started."))
+        self.putty.settle(0.6)
+        # RETURN wakes the console, back to user EXEC.
+        self.putty.type("\r")
+        self.putty.settle(0.6)
+        self.assertEqual(self.putty.cursor_line(), "Router>",
+                         "\n" + self.putty.screen())
+        self.putty.type("enable\r")
+        self.putty.settle(0.6)
+        self.assertEqual(self.putty.cursor_line(), "Router#",
+                         "\n" + self.putty.screen())
+
+    def test_typed_command_at_press_return_runs_after_wake(self):
+        self.putty.type("enable\r")
+        self.putty.settle()
+        self.putty.type("exit\r")
+        self.assertTrue(self.putty.wait_screen("Press RETURN to get "
+                                               "started."))
+        self.putty.settle(0.6)
+        # Typing enable and Enter at the logout screen wakes the
+        # console first, then the queued command runs.
+        self.putty.type("enable\r")
+        self.putty.settle(0.8)
+        self.assertEqual(self.putty.cursor_line(), "Router#",
+                         "\n" + self.putty.screen())
+
+    def test_disable_returns_user_prompt(self):
+        self.putty.type("enable\r")
+        self.putty.settle()
+        self.putty.type("disable\r")
+        self.putty.settle(0.6)
+        self.assertEqual(self.putty.cursor_line(), "Router>",
+                         "\n" + self.putty.screen())
+
+    def test_show_version_pager_no_marker_left(self):
+        self.putty.type("enable\r")
+        self.putty.settle()
+        self.putty.type("show version\r")
+        self.assertTrue(self.putty.wait_screen("--More--"))
+        self.putty.type(" ")
+        self.putty.settle(0.6)
+        self.putty.type(" ")
+        self.assertTrue(self.putty.wait_screen("Configuration register"))
+        self.putty.settle()
+        self.assertNotIn("--More--", self.putty.full_text(),
+                         "\n" + self.putty.full_text())
+        self.assertEqual(self.putty.cursor_line(), "Router#")
+
+    def test_configure_terminal_ctrl_z(self):
+        self.putty.type("enable\r")
+        self.putty.settle()
+        self.putty.type("configure terminal\r")
+        self.assertTrue(self.putty.wait_screen("Router(config)#"))
+        self.putty.settle()
+        self.putty.type(b"\x1a")
+        self.assertTrue(self.putty.wait_screen("%SYS-5-CONFIG_I"))
+        self.putty.settle()
+        self.assertEqual(self.putty.cursor_line(), "Router#",
+                         "\n" + self.putty.screen())
+
+    def test_history_arrows(self):
+        self.putty.type("enable\r")
+        self.putty.settle()
+        self.putty.type("show clock\r")
+        self.assertTrue(self.putty.wait_screen("*05:44:00"))
+        self.putty.settle()
+        self.putty.type(b"\x1b[A")
+        self.putty.settle()
+        self.assertEqual(self.putty.cursor_line(), "Router#show clock",
+                         "\n" + self.putty.screen())
+        self.putty.type(b"\x1b[B")
+        self.putty.settle()
+        self.assertEqual(self.putty.cursor_line(), "Router#")
+        self.putty.type(b"\x1b[A\r")
+        self.putty.settle(0.6)
+        self.assertEqual(self.fake.commands[-1], "show clock")
+
+    def test_tab_completion(self):
+        self.putty.type("sh\t")
+        self.putty.settle(0.8)
+        self.assertEqual(self.putty.cursor_line(), "Router>show",
+                         "\n" + self.putty.screen())
+        self.putty.type("clock\r")
+        self.assertTrue(self.putty.wait_screen("*05:44:00"))
+
+    def test_help_question_mark(self):
+        self.putty.type("show ?")
+        self.assertTrue(self.putty.wait_screen("Display the system clock"))
+        self.putty.settle(0.6)
+        self.assertEqual(self.putty.cursor_line(), "Router>show",
+                         "\n" + self.putty.screen())
+
+    def test_backspace_and_midline_insert(self):
+        self.putty.type("show clokx")
+        self.putty.type(b"\x7f\x7f")  # delete x, k -> show clo
+        self.putty.type("ck\r")
+        self.assertTrue(self.putty.wait_screen("*05:44:00"))
+        self.assertEqual(self.fake.commands[-1], "show clock")
+        # Mid-line insert: type "show lock", go left 4, insert c.
+        self.putty.type("show lock")
+        self.putty.type(b"\x1b[D\x1b[D\x1b[D\x1b[D")
+        self.putty.type("c")
+        self.putty.settle()
+        self.assertEqual(self.putty.cursor_line(), "Router>show clock",
+                         "\n" + self.putty.screen())
+        self.putty.type("\r")
+        self.putty.settle(0.6)
+        self.assertEqual(self.fake.commands[-1], "show clock")
+
+    def test_ctrl_c_clears_line(self):
+        self.putty.type("show ver")
+        self.putty.type(b"\x03")
+        self.putty.settle(0.6)
+        self.assertEqual(self.putty.cursor_line(), "Router>",
+                         "\n" + self.putty.screen())
+        self.putty.type("enable\r")
+        self.putty.settle(0.6)
+        self.assertEqual(self.putty.cursor_line(), "Router#")
+
+    def test_disconnect_reconnect_queued(self):
+        self.putty.type("enable\r")
+        self.putty.settle()
+        self.fake.stop()
+        self.assertTrue(self.putty.wait_screen("Waiting to reconnect"))
+        self.putty.type("show clock\r")
+        self.putty.settle()
+        self.fake.start()
+        self.assertTrue(self.putty.wait_screen("reconnected to Router0"))
+        self.assertTrue(self.putty.wait_screen("*05:44:00"))
+        self.putty.settle()
+        self.assertEqual(self.putty.cursor_line(), "Router#",
+                         "\n" + self.putty.screen())
+
+
+class PagerSplitMarkerTest(unittest.TestCase):
+    def run_split(self, split):
+        fake = FakeIOS(marker_split=split)
+        fake.start()
+        putty = PuttySession(fake)
+        try:
+            self.assertTrue(putty.wait_screen("connected to Router0"))
+            putty.type("show version\r")
+            self.assertTrue(putty.wait_screen("--More--"))
+            putty.settle()
+            putty.type(" ")
+            putty.settle(0.6)
+            putty.type(" ")
+            self.assertTrue(putty.wait_screen("Configuration register"))
+            putty.settle()
+            self.assertNotIn("--More--", putty.full_text(),
+                             f"split={split}\n" + putty.full_text())
+        finally:
+            putty.close()
+            fake.stop()
+
+    def test_marker_split_early(self):
+        self.run_split("early")
+
+    def test_marker_split_late(self):
+        self.run_split("late")
+
+
+if __name__ == "__main__":
+    unittest.main()
