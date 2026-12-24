@@ -67,14 +67,68 @@ than the one edited.
 
 Then open PuTTY, set connection type to Raw, host `127.0.0.1`, port `2323`,
 and click Open. The bridge lists the devices in your topology that have
-a CLI, with name and model. Type the number and press Enter:
+a CLI, with name, model, session status, and device port. Type the
+number and press Enter:
 
 ```text
 Devices with a CLI:
-  1. Router0 (2911)
-  2. Switch0 (2960)
+  1. Router0 (2911) [free] port 2331
+  2. Switch0 (2960) [free] port 2332
+  3. PC0 (PC-PT) [free] port 2333
 Select device (number, Enter; r refresh):
 ```
+
+## Multi session console server
+
+Open one PuTTY window per device and work on them at the same time,
+like a real console server. Two ways in:
+
+| Way | Port | Use |
+| --- | --- | --- |
+| Menu | 2323 | Pick a device by number, Ctrl+] returns here |
+| Device port | 2330 + topology index | Opens that device directly |
+
+The menu shows each device port. Save one PuTTY session per device
+with its name and port, for example Router0 on 2331. A device port
+follows the topology index, so it stays the same across bridge
+restarts while the topology order is unchanged. Adding, removing, or
+renaming a device can shift indexes; the menu always shows the
+current port. Duplicate names share one lock, rename devices to keep
+them apart.
+
+Status in the menu is `free` or `in use`. One device takes one
+session: a second window is told the device is in use and cannot
+take it over. The lock is not a password. The bridge listens on
+`127.0.0.1` only, and any local program can still connect.
+
+Ctrl+] works per window and returns only that window to the menu.
+Reconnect and the queued commands are per session too: closing
+Packet Tracer queues each window on its own, and each reconnects to
+its own device.
+
+PC and laptop command prompts are listed too. They open with a black
+background and light grey text, prompt `C:\>`, and run the simulated
+PC commands such as `ipconfig`, `ping`, and `tracert`. This is the
+Packet Tracer PC, never your Windows CMD. Colors reset when you
+return to the menu. `exit` or Ctrl+] leaves the PC.
+
+Every device session writes a transcript to `logs/` in the bridge
+folder, one file per device per day, timestamped. Passwords are
+never echoed, never enter history, and never reach the log. A config
+file you send can contain secrets and its lines do appear in the
+transcript, so treat the logs as sensitive.
+
+Two bridge commands work inside a router or switch session:
+
+- `!send C:\path\config.txt` sends the file line by line, waiting
+  for the prompt after each line. It stops at the first device error
+  and says so. Ctrl+C stops it too. Blank lines and lines starting
+  with `!` are skipped.
+- `!broadcast show clock` asks first, listing the target devices.
+  Type `yes` to send, anything else cancels. It only targets free
+  routers and switches, never PCs, never a device waiting at a
+  `Password:` prompt, and reports sent and skipped per device.
+  Broadcast is never on by default.
 
 The menu checks the topology on its own. Add or remove a device in
 Packet Tracer while the menu is open and the list updates without
@@ -102,9 +156,8 @@ topology are open. If Packet Tracer closes mid-session, the PuTTY session
 stays open, commands you type are queued, and the bridge reconnects when
 Packet Tracer is back.
 
-Devices without an IOS CLI are not listed, for example a power
-distribution device. PC command prompts are not supported yet and are
-skipped too. If listing ever fails on your Packet Tracer version,
+Devices without a CLI are not listed, for example a power
+distribution device. If listing ever fails on your Packet Tracer version,
 `--device-index 1` skips the menu and opens that topology index
 directly. The same fallback works with `"device_index": 1` in
 `config.local.json`.
@@ -127,17 +180,17 @@ The CLI behaves like a real console:
 
 This is an MVP. Known limits:
 
-- One device at a time per PuTTY session. Ctrl+] or exit twice
-  switches device.
+- One session per device. A second window cannot take over a device
+  that is in use.
 - Commands are sent line by line when you press Enter. Tab completion and
   `?` help ask Packet Tracer and take a fraction of a second.
 - There is no installer yet. Setup is one script plus one ExApp registration
   in Packet Tracer.
 - The bridge listens on `127.0.0.1` only, but any local program can connect
   without a password. Use it on your own machine.
-- Tested on Packet Tracer 9.0.1 on Windows with routers and a switch.
-  PC command prompts and other Packet Tracer versions are not verified
-  yet.
+- Tested on Packet Tracer 9.0.1 on Windows with routers, a switch,
+  and a PC command prompt (ipconfig and ping proven live
+  2026-12-24). Other Packet Tracer versions are not verified yet.
 
 ## Development
 
