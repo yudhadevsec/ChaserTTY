@@ -152,9 +152,14 @@ class FakeIOS:
             {"name": "Switch0", "model": "2960", "cli": True,
              "mode": "user", "line_text": "", "pager_page": 0,
              "marker_style": "space"},
+            {"name": "PC0", "model": "PC-PT", "cli": True,
+             "mode": "pc", "line_text": "", "pager_page": 0,
+             "marker_style": "space"},
         ]
 
     def prompt_of(self, dev):
+        if dev["mode"] == "pc":
+            return "C:\\>"
         base = dev["name"].rstrip("0123456789")
         return {"user": f"{base}>", "priv": f"{base}#",
                 "config": f"{base}(config)#", "logout": "",
@@ -237,6 +242,17 @@ class FakeIOS:
 
     def _command(self, conn, dev, command):
         self.commands.append(command)
+        dev.setdefault("commands", []).append(command)
+        if dev["mode"] == "pc":
+            if command.strip() == "ipconfig":
+                self._output(conn, f"{command}\nIPv4 Address: 0.0.0.0\n"
+                                   f"{self.prompt_of(dev)}")
+            elif command.strip().startswith("ping"):
+                self._output(conn, f"{command}\nReply from 127.0.0.1: "
+                                   f"bytes=32\n{self.prompt_of(dev)}")
+            else:
+                self._output(conn, f"{command}\n{self.prompt_of(dev)}")
+            return
         cmd = command.strip()
         if dev["mode"] == "logout":
             return  # logged out: commands do nothing, RETURN wakes it
@@ -506,7 +522,7 @@ class FakeIOS:
 class PuttySession:
     """One bridge session driven through the terminal emulator."""
 
-    def __init__(self, fake):
+    def __init__(self, fake, **extra):
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
@@ -521,7 +537,8 @@ class PuttySession:
             target=bridge.handle_client,
             args=(accepted, None, "net.chasertty.bridge", "test-key"),
             kwargs={"pt_port": fake.port, "reconnect_delay": 0.05,
-                    "max_delay": 0.1, "menu_refresh_interval": 0.1},
+                    "max_delay": 0.1, "menu_refresh_interval": 0.1,
+                    **extra},
             daemon=True).start()
 
     def _pump(self):
@@ -775,19 +792,19 @@ class DeviceMenuTest(unittest.TestCase):
             {"name": "Router1", "model": "ISR4321", "cli": True,
              "mode": "dialog", "line_text": "", "pager_page": 0,
              "marker_style": "space"})
-        self.assertTrue(self.putty.wait_screen("3. Router1 (ISR4321)"),
+        self.assertTrue(self.putty.wait_screen("4. Router1 (ISR4321)"),
                         "\n" + self.putty.full_text())
         # Manual refresh with r redraws the current list.
         before = self.putty.full_text().count("Select device")
         self.putty.type("r\r")
         self.assertTrue(self.putty.wait_count("Select device",
                                               before + 1))
-        # Removing Switch0 shifts the list, Router1 becomes number 2.
+        # Removing Switch0 shifts the list, Router1 becomes number 3.
         self.fake.devices = [d for d in self.fake.devices
                              if d["name"] != "Switch0"]
-        self.assertTrue(self.putty.wait_screen("2. Router1 (ISR4321)"),
+        self.assertTrue(self.putty.wait_screen("3. Router1 (ISR4321)"),
                         "\n" + self.putty.full_text())
-        self.putty.type("2\r")
+        self.putty.type("3\r")
         self.assertTrue(self.putty.wait_screen("connected to Router1"))
         self.assertTrue(self.putty.wait_screen("[yes/no]:"),
                         "\n" + self.putty.full_text())

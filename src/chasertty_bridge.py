@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 PT_HOST, PT_PORT = "127.0.0.1", 39000
 ENC = "utf-8"
@@ -71,6 +71,68 @@ def decode_payload(payload):
     return parts
 
 PROMPT_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:\([^)]*\))?[#>]$")
+PC_PROMPT_RE = re.compile(r"^[A-Za-z]:\\[^>]*>$")
+DEVICE_PORT_BASE = 2330  # topology index 1 -> port 2331, and so on
+
+
+def is_pc_prompt(prompt):
+    return bool(PC_PROMPT_RE.match((prompt or "").strip()))
+
+
+def is_pc_device(device):
+    return is_pc_prompt(device.get("prompt", "")) or \
+        device.get("model", "") in ("PC-PT", "Laptop-PT")
+
+
+class SessionRegistry:
+    """One active PuTTY session per device, shared by all sessions.
+
+    Multi-session console server: every PuTTY window has its own PTMP
+    connection, so two windows on two devices never share output.
+    This registry is the lock that stops two windows opening the same
+    device and fighting over its console.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._owners = {}  # device name -> session id
+
+    def acquire(self, name, owner):
+        with self._lock:
+            current = self._owners.get(name)
+            if current is not None and current != owner:
+                return False
+            self._owners[name] = owner
+            return True
+
+    def release(self, name, owner):
+        with self._lock:
+            if self._owners.get(name) == owner:
+                del self._owners[name]
+
+    def status(self, name, owner=None):
+        with self._lock:
+            current = self._owners.get(name)
+        if current is None:
+            return "free"
+        return "yours" if current == owner else "in use"
+
+
+REGISTRY = SessionRegistry()
+_REGISTRIES = {}
+_REGISTRIES_LOCK = threading.Lock()
+
+
+def registry_for(pt_port):
+    """Lock registry per Packet Tracer endpoint.
+
+    One bridge process serves one Packet Tracer, so in production
+    this is a single registry. Keying by endpoint keeps separate
+    fake Packet Tracers in tests from locking each other's devices.
+    """
+    with _REGISTRIES_LOCK:
+        return _REGISTRIES.setdefault(pt_port, SessionRegistry())
+
 
 
 class OutputFilter:
@@ -302,6 +364,9 @@ class OutputFilter:
         for match in re.finditer(
                 r"(?:^|\n)([A-Za-z0-9_.-]+(?:\([^)]*\))?[#>])\n", text):
             pass
+        if match is None:
+            for match in re.finditer(r"(?:^|\n)([A-Za-z]:\\[^>\n]*>)\n", text):
+                pass
         if match and text[match.end():].strip():
             self._last_prompt = match.group(1)
             self.prompt = match.group(1)
@@ -312,7 +377,7 @@ class OutputFilter:
                 text += "\n"
             return text + match.group(1)
         stripped = text.strip()
-        if PROMPT_RE.match(stripped):
+        if PROMPT_RE.match(stripped) or PC_PROMPT_RE.match(stripped):
             if stripped == self._last_prompt and not self._awaiting:
                 return ""
             self._last_prompt = stripped
@@ -324,7 +389,7 @@ class OutputFilter:
         if not stripped:
             return text
         tail = text.rstrip("\r\n").rsplit("\n", 1)[-1].strip()
-        if PROMPT_RE.match(tail):
+        if PROMPT_RE.match(tail) or PC_PROMPT_RE.match(tail):
             self._last_prompt = tail
             self.prompt = tail
             self._awaiting = False
@@ -807,8 +872,8 @@ def is_cli_prompt(prompt):
     text = (prompt or "").strip()
     if not text:
         return True  # logged out at Press RETURN, or banner password
-    if re.match(r"^[A-Za-z]:\\", text):
-        return False
+    if is_pc_prompt(text):
+        return True  # PC command prompt, proven live 2026-12-24
     return bool(
         PROMPT_RE.match(text)
         or re.search(r"(?i)\b(password|username)\s*:\s*$", text)
@@ -824,7 +889,8 @@ def list_devices(pt):
     index getName, getModel, and getCommandLine().getPrompt(). A power
     distribution device has no command line and the prompt call errors,
     so it is skipped. A PC prompt such as C:\\> is not IOS, PC command
-    prompts are out of scope for now and are skipped too. An empty
+    prompts are included, proven live with ipconfig and ping on
+    PC0 2026-12-24. An empty
     prompt is kept: a logged-out console at Press RETURN has none.
     """
     count = int(pt.call([("network", []), ("getDeviceCount", [])])[-1])
@@ -848,13 +914,17 @@ def list_devices(pt):
     return devices
 
 
-def format_menu(devices):
+def format_menu(devices, registry=None, owner=None):
     lines = ["Devices with a CLI:"]
     if not devices:
         lines.append("  (none yet, add a device to the topology)")
     for number, device in enumerate(devices, 1):
         model = f" ({device['model']})" if device["model"] else ""
-        lines.append(f"  {number}. {device['name']}{model}")
+        status = registry.status(device["name"], owner) \
+            if registry is not None else "free"
+        port = DEVICE_PORT_BASE + device["index"]
+        lines.append(f"  {number}. {device['name']}{model} "
+                     f"[{status}] port {port}")
     lines.append("Select device (number, Enter; r refresh): ")
     return "\r\n".join(lines)
 
@@ -880,7 +950,8 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                   app_key="",
                   pt_host=PT_HOST, pt_port=PT_PORT,
                   reconnect_delay=1.0, max_delay=5.0,
-                  error_hold=120.0, menu_refresh_interval=2.0):
+                  error_hold=120.0, menu_refresh_interval=2.0,
+                  registry=None, log_dir="logs", auto_index=None):
     """Serve one PuTTY session, reconnecting to Packet Tracer as needed.
 
     Closing Packet Tracer, or connecting PuTTY before it is open, no
@@ -911,6 +982,28 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
 
     def log(message):
         print(f"[ChaserTTY] {message}", flush=True)
+
+    def transcript(text):
+        """Append cleaned output or a command to the device log.
+
+        One file per device per day under logs/, timestamped.
+        Passwords never reach here: secret input is not logged and
+        the password prompt output carries no typed characters.
+        """
+        if not log_dir or not selected_name or not text:
+            return
+        try:
+            os.makedirs(log_dir, exist_ok=True)
+            safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", selected_name)
+            path = os.path.join(
+                log_dir, f"{safe}-{time.strftime('%Y%m%d')}.log")
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            with open(path, "a", encoding=ENC) as fh:
+                for line_text in text.replace("\r\n", "\n").split("\n"):
+                    if line_text.strip():
+                        fh.write(f"[{stamp}] {line_text.rstrip()}\n")
+        except OSError:
+            pass
 
     def send_client(text):
         with send_lock:
@@ -970,7 +1063,12 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
     # Ctrl+] returns to the menu mid-session. A fixed index keeps the
     # old direct behavior, reconnecting to that device.
     menu_mode = device_index is None
-    selected = device_index
+    registry = registry_for(pt_port) if registry is None else registry
+    session_id = uuid.uuid4().hex
+    selected = auto_index if auto_index is not None else device_index
+    selected_pc = False
+    config_lines = collections.deque()  # !send file, one per prompt
+    broadcast_pending = None  # command waiting for yes confirmation
     selected_name = ""
     menu_devices = []
     menu_input = ""
@@ -1005,6 +1103,13 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
             editor.prompt = out_filter.prompt
         if not cleaned:
             return
+        transcript(cleaned)
+        if config_lines and re.search(
+                r"(?m)^% (Invalid|Incomplete|Ambiguous)|^%Error",
+                cleaned):
+            config_lines.clear()
+            safe_send("\r\n[ChaserTTY] Config file stopped: device "
+                      "reported an error.\r\n")
         if not was_busy and not out_filter.pager_active \
                 and cleaned.strip() \
                 and not cleaned.rstrip("\r\n").endswith(editor.prompt):
@@ -1087,6 +1192,9 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
 
     def do_tab():
         prefix = editor.line[:editor.pos]
+        if selected_pc:
+            safe_send("\a")
+            return
         if pt is None or out_filter.busy or not prefix.strip():
             safe_send("\a" if out_filter.waiting_input
                       else "\a" + editor.redraw())
@@ -1098,6 +1206,10 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
 
     def do_help():
         prefix = editor.line[:editor.pos]
+        if selected_pc:
+            # ? is a normal character in a PC command prompt.
+            process_items(editor.feed(b"?"))
+            return
         if pt is None or out_filter.busy:
             safe_send("\a" if out_filter.waiting_input
                       else "\a" + editor.redraw())
@@ -1108,12 +1220,93 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
             safe_send("\r\n" + help_text.replace("\n", "\r\n") + "\r\n")
         safe_send(editor.redraw())
 
+    def start_send_file(path):
+        """Queue a config file, one line per prompt, stop on error."""
+        try:
+            with open(path, encoding=ENC) as fh:
+                lines = [ln.rstrip("\r\n") for ln in fh]
+        except OSError as exc:
+            safe_send(f"[ChaserTTY] Cannot read {path}: {exc}\r\n"
+                      + editor.prompt)
+            return
+        lines = [ln for ln in lines if ln.strip()
+                 and not ln.strip().startswith("!")]
+        config_lines.clear()
+        config_lines.extend(lines)
+        safe_send(f"[ChaserTTY] Sending {len(lines)} lines from "
+                  f"{path}, one per prompt. Ctrl+C stops.\r\n")
+
+    def broadcast_targets():
+        devices = list_devices(pt)
+        return [d for d in devices
+                if d["name"] != selected_name
+                and registry.status(d["name"], session_id) == "free"
+                and not is_pc_device(d)
+                and not re.search(
+                    r"(?i)password\s*:\s*$", d.get("prompt", ""))]
+
+    def ask_broadcast(command_text):
+        nonlocal broadcast_pending
+        if not command_text:
+            safe_send("[ChaserTTY] Usage: !broadcast <command>\r\n"
+                      + editor.prompt)
+            return
+        try:
+            targets = broadcast_targets()
+        except Exception as exc:  # noqa: BLE001
+            safe_send(f"[ChaserTTY] Broadcast failed: {exc}\r\n"
+                      + editor.prompt)
+            return
+        names = ", ".join(d["name"] for d in targets) or "none free"
+        broadcast_pending = command_text
+        safe_send(f"[ChaserTTY] Broadcast '{command_text}' to "
+                  f"{names}? Type yes to send, anything else "
+                  "cancels.\r\n")
+
+    def do_broadcast(command_text):
+        sent, skipped = [], []
+        for device in broadcast_targets():
+            if not registry.acquire(device["name"], session_id):
+                skipped.append(device["name"])
+                continue
+            try:
+                pt.call(device_line(device["index"])
+                        + [("enterCommand", [(8, command_text)])])
+                sent.append(device["name"])
+            except Exception:  # noqa: BLE001
+                skipped.append(device["name"])
+            finally:
+                registry.release(device["name"], session_id)
+        safe_send("[ChaserTTY] Broadcast sent to: "
+                  + (", ".join(sent) or "none")
+                  + ("; skipped: " + ", ".join(skipped) if skipped
+                     else "") + "\r\n" + editor.prompt)
+
     def process_items(items):
-        nonlocal escape_pending
+        nonlocal escape_pending, broadcast_pending
         for kind, value in items:
             if kind == "send":
                 safe_send(value)
             elif kind == "command":
+                if broadcast_pending is not None:
+                    command_text, broadcast_pending = broadcast_pending, None
+                    if value.strip().lower() == "yes":
+                        do_broadcast(command_text)
+                    else:
+                        safe_send("[ChaserTTY] Broadcast cancelled.\r\n"
+                                  + editor.prompt)
+                    return
+                if value.strip().startswith("!send "):
+                    start_send_file(value.strip()[6:].strip())
+                    return
+                if value.strip().startswith("!broadcast "):
+                    ask_broadcast(value.strip()[11:].strip())
+                    return
+                if menu_mode and selected_pc \
+                        and value.strip().lower() == "exit" \
+                        and not out_filter.busy:
+                    back_to_menu()
+                    return
                 if menu_mode and value.strip().lower() in ("exit", "logout") \
                         and editor.prompt.endswith(">") \
                         and not out_filter.busy \
@@ -1127,6 +1320,8 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                     # Ctrl+] does the same from any mode.
                     back_to_menu()
                     return
+                if not out_filter.waiting_password:
+                    transcript(editor.prompt + value)
                 pending.append(value)
             elif kind == "tab":
                 do_tab()
@@ -1134,6 +1329,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                 do_help()
             elif kind == "ctrl_c":
                 pending.clear()
+                config_lines.clear()
                 if pt is not None:
                     out_filter.expect_echo("")
                     enter_char(3)
@@ -1150,7 +1346,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                     escape_pending = True
 
     def show_menu():
-        safe_send(format_menu(menu_devices) + menu_input)
+        safe_send(format_menu(menu_devices, registry, session_id) + menu_input)
 
     def refresh_menu(force=False, prefix="\r\n"):
         """Re-query the topology while the menu is open.
@@ -1169,7 +1365,10 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         except Exception:  # noqa: BLE001 - keep the list we have
             return False
         if not force and devices_signature(devices) == \
-                devices_signature(menu_devices):
+                devices_signature(menu_devices) and \
+                [registry.status(d["name"], session_id) for d in devices] == \
+                [registry.status(d["name"], session_id)
+                 for d in menu_devices]:
             return False
         menu_devices = devices
         safe_send(prefix)
@@ -1179,7 +1378,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
     def open_selected(index, verb="connected to"):
         """Open device index on the current PT connection. True on success."""
         nonlocal line, line_uuid, selected, selected_name, escape_pending
-        nonlocal password_hint_shown
+        nonlocal password_hint_shown, selected_pc
         escape_pending = False
         password_hint_shown = False
         try:
@@ -1187,9 +1386,15 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         except Exception as exc:  # noqa: BLE001
             safe_send(f"\r\n[ChaserTTY] Could not open device: {exc}\r\n")
             return False
-        if selected_name:
+        if not registry.acquire(name, session_id):
+            safe_send(f"\r\n[ChaserTTY] {name} is in use by another "
+                      "PuTTY session. Pick a free device.\r\n")
+            return False
+        if selected_name and selected_name != name:
             histories[selected_name] = editor.history
+            registry.release(selected_name, session_id)
         selected, selected_name = index, name
+        selected_pc = is_pc_prompt(prompt)
         line, line_uuid = new_line, new_uuid
         state = saved_states.pop(name, None)
         if state:
@@ -1222,8 +1427,15 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
             out_filter.last_line = prompt
             editor.secret = out_filter.waiting_password
             editor.record_history = False
+        if selected_pc:
+            # CMD look: black background, light grey text. Reset on
+            # the way back to the menu so PuTTY colors return.
+            safe_send("\x1b[40m\x1b[37m\x1b[2J\x1b[H")
         safe_send(f"ChaserTTY {__version__} {verb} {name} "
                   "(Packet Tracer IPC)\r\n")
+        if menu_mode and not selected_pc:
+            safe_send("Bridge commands: !send <config file>, "
+                      "!broadcast <command> (asks first).\r\n")
         if menu_mode:
             safe_send("Ctrl+] returns to the device menu from any "
                       "prompt, including Password:. Ctrl+C does the "
@@ -1249,7 +1461,13 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
 
     def back_to_menu():
         nonlocal line, line_uuid, selected, selected_name, menu_input
-        nonlocal escape_pending, next_menu_refresh, out_filter
+        nonlocal escape_pending, next_menu_refresh, out_filter, selected_pc
+        if selected_pc:
+            safe_send("\x1b[0m")
+        if selected_name:
+            registry.release(selected_name, session_id)
+        selected_pc = False
+        config_lines.clear()
         escape_pending = False
         if selected_name:
             histories[selected_name] = editor.history
@@ -1457,6 +1675,14 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
 
     def flush_pending():
         nonlocal wake_echo
+        if not pending and config_lines and pt is not None \
+                and line is not None and not out_filter.busy \
+                and not out_filter.waiting_input \
+                and not out_filter.waiting_return \
+                and not out_filter.pager_active:
+            pending.append(config_lines.popleft())
+            if not config_lines:
+                safe_send("[ChaserTTY] Config file sent.\r\n")
         while pending and pt is not None and line is not None \
                 and not out_filter.pager_active:
             if out_filter.waiting_return:
@@ -1603,6 +1829,8 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         end_reason = f"unexpected error: {exc}"
         hold_error(f"Unexpected bridge error: {exc}")
     finally:
+        if selected_name:
+            registry.release(selected_name, session_id)
         if pt is not None:
             pt.close()
         # Shutdown before close: a plain close can leave the reader
@@ -1624,6 +1852,9 @@ def main(argv=None):
                         help="skip the device menu and open this topology "
                              "index directly (fallback if listing fails)")
     parser.add_argument("--port", type=int, default=2323)
+    parser.add_argument("--device-ports", type=int, default=20,
+                        help="also listen on 2331..2330+N, one port "
+                             "per topology index, 0 disables")
     parser.add_argument("--version", action="version",
                         version=f"ChaserTTY {__version__}")
     args = parser.parse_args(argv)
@@ -1669,13 +1900,46 @@ def main(argv=None):
     print("[ChaserTTY] PuTTY: Raw, 127.0.0.1, port "
           f"{args.port}. Local echo Force off, local line editing "
           "Force off. Ctrl+C to stop.", flush=True)
-    try:
+
+    def serve(listener, auto_index=None):
         while True:
-            client, addr = server.accept()
-            print(f"[ChaserTTY] client {addr}", flush=True)
-            threading.Thread(target=handle_client,
-                             args=(client, args.device_index, app_id, app_key),
-                             daemon=True).start()
+            try:
+                client, addr = listener.accept()
+            except OSError:
+                return
+            print(f"[ChaserTTY] client {addr} auto={auto_index}",
+                  flush=True)
+            threading.Thread(
+                target=handle_client,
+                args=(client, args.device_index, app_id, app_key),
+                kwargs={"auto_index": auto_index},
+                daemon=True).start()
+
+    # One port per topology index: index 1 is 2331, index 7 is 2337.
+    # Save a PuTTY session per device with its port and name. The
+    # menu on the main port shows each device port and free/in use.
+    for index in range(1, args.device_ports + 1):
+        port = DEVICE_PORT_BASE + index
+        if port == args.port:
+            continue
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            listener.bind(("127.0.0.1", port))
+            listener.listen(5)
+        except OSError as exc:
+            print(f"[ChaserTTY] device port {port} unavailable: {exc}",
+                  flush=True)
+            listener.close()
+            continue
+        threading.Thread(target=serve, args=(listener, index),
+                         daemon=True).start()
+    if args.device_ports:
+        print(f"[ChaserTTY] device ports {DEVICE_PORT_BASE + 1}-"
+              f"{DEVICE_PORT_BASE + args.device_ports}, one per "
+              "topology index, shown in the menu.", flush=True)
+    try:
+        serve(server)
     except KeyboardInterrupt:
         print("[ChaserTTY] stopped")
 
