@@ -1112,11 +1112,13 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                     escape_pending = True
                 elif byte in (32, 13, 113, 3):
                     out_filter.expect_echo("")
-                    enter_char(byte)
-                    out_filter.pager_key_sent()
                     if byte == 3:
                         pending.clear()
+                        # Print ^C before the device answers, or its
+                        # prompt can land first and ^C trails after it.
                         safe_send("^C")
+                    enter_char(byte)
+                    out_filter.pager_key_sent()
                 elif byte == 10:
                     out_filter.expect_echo("")
                     enter_char(13)
@@ -1141,8 +1143,8 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                 elif byte == 3:  # Ctrl+C interrupts the running command
                     pending.clear()
                     out_filter.expect_echo("")
-                    enter_char(3)
                     safe_send("^C")
+                    enter_char(3)
             return
         if b"\x1e" in data:
             head, _, tail = data.partition(b"\x1e")
