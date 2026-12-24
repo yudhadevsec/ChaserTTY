@@ -76,9 +76,10 @@ DEVICE_PORT_BASE = 2331  # topology index 0 -> port 2331, and so on
 DEVICE_PORT_COUNT = 20  # direct ports cover topology indexes 0-19
 
 
-def device_port(index):
+def device_port(index, count=DEVICE_PORT_COUNT):
     """Direct PuTTY port for a topology index, or None past the cap."""
-    if 0 <= index < DEVICE_PORT_COUNT:
+    count = max(0, min(count, DEVICE_PORT_COUNT))
+    if 0 <= index < count:
         return DEVICE_PORT_BASE + index
     return None
 
@@ -87,8 +88,22 @@ _SECRET_PATTERNS = [
     # enable password/secret, line password, username x password/secret,
     # with optional IOS encryption type digit before the value.
     re.compile(r"(?i)\b(password|secret)(\s+(?:0|5|7|8|9)\s+|\s+)(\S+)"),
+    # wpa-psk ascii 0 <value>, pre-shared-key ascii/hex <value>.
+    re.compile(r"(?i)\b(wpa-psk|pre-shared-key)"
+               r"(\s+(?:ascii|hex)(?:\s+(?:0|6|7))?\s+)(\S+)"),
     re.compile(r"(?i)\b(key-string|pre-shared-key|wpa-psk|psk|community)"
                r"(\s+(?:0|6|7)\s+|\s+)(\S+)"),
+    # crypto isakmp key [type] <value>, radius/tacacs-server key.
+    re.compile(r"(?i)\b(crypto\s+isakmp\s+key|radius-server\s+key|"
+               r"tacacs-server\s+key)(\s+(?:0|6|7)\s+|\s+)(\S+)"),
+    # ntp authentication-key <id> md5 <value>,
+    # ip ospf message-digest-key <id> md5 <value>.
+    re.compile(r"(?i)\b((?:ntp\s+)?authentication-key\s+\d+\s+md5|"
+               r"message-digest-key\s+\d+\s+md5)(\s+)(\S+)"),
+    # vrrp <id> authentication [md5] <value>. The md5 key-string
+    # shape is already covered above, this catches the plain form.
+    re.compile(r"(?i)\b(vrrp\s+\d+\s+authentication)"
+               r"(\s+(?:md5\s+)?(?!key-string\b))(\S+)"),
     re.compile(r"(?i)\b(key)(\s+\d+\s+)(\S+)"),
 ]
 
@@ -97,8 +112,12 @@ def redact_secrets(text):
     """Hide secret values before text reaches history or transcript.
 
     Covers the common IOS shapes: password, secret, key-string,
-    pre-shared-key, wpa-psk, snmp community, and key <id> <value>.
-    The command itself stays readable, only the value is replaced.
+    pre-shared-key and wpa-psk ascii/hex, snmp community,
+    crypto isakmp key, radius/tacacs-server key, ntp
+    authentication-key and ospf message-digest-key md5, vrrp
+    authentication, and key <id> <value>. crypto key generate is
+    not a secret and stays readable. The command itself stays
+    readable, only the value is replaced.
     """
     for pattern in _SECRET_PATTERNS:
         text = pattern.sub(lambda m: m.group(1) + m.group(2)
@@ -946,7 +965,8 @@ def list_devices(pt):
     return devices
 
 
-def format_menu(devices, registry=None, owner=None):
+def format_menu(devices, registry=None, owner=None,
+                device_ports=DEVICE_PORT_COUNT):
     lines = ["Devices with a CLI:"]
     if not devices:
         lines.append("  (none yet, add a device to the topology)")
@@ -954,7 +974,7 @@ def format_menu(devices, registry=None, owner=None):
         model = f" ({device['model']})" if device["model"] else ""
         status = registry.status(device["name"], owner) \
             if registry is not None else "free"
-        port = device_port(device["index"])
+        port = device_port(device["index"], device_ports)
         where = f"port {port}" if port is not None else "menu only"
         lines.append(f"  {number}. {device['name']}{model} "
                      f"[{status}] {where}")
@@ -984,7 +1004,8 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                   pt_host=PT_HOST, pt_port=PT_PORT,
                   reconnect_delay=1.0, max_delay=5.0,
                   error_hold=120.0, menu_refresh_interval=2.0,
-                  registry=None, log_dir="logs", auto_index=None):
+                  registry=None, log_dir="logs", auto_index=None,
+                  device_ports=DEVICE_PORT_COUNT):
     """Serve one PuTTY session, reconnecting to Packet Tracer as needed.
 
     Closing Packet Tracer, or connecting PuTTY before it is open, no
@@ -1401,7 +1422,8 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                     escape_pending = True
 
     def show_menu():
-        safe_send(format_menu(menu_devices, registry, session_id) + menu_input)
+        safe_send(format_menu(menu_devices, registry, session_id,
+                              device_ports) + menu_input)
 
     def refresh_menu(force=False, prefix="\r\n"):
         """Re-query the topology while the menu is open.
@@ -1973,7 +1995,8 @@ def main(argv=None):
             threading.Thread(
                 target=handle_client,
                 args=(client, args.device_index, app_id, app_key),
-                kwargs={"auto_index": auto_index},
+                kwargs={"auto_index": auto_index,
+                        "device_ports": args.device_ports},
                 daemon=True).start()
 
     # One port per topology index: index 0 is 2331, index 7 is 2338.

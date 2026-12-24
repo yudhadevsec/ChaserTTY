@@ -179,6 +179,17 @@ class ReviewFixTest(unittest.TestCase):
         self.assertIn("Router19 (2911) [free] port 2350", menu)
         self.assertIn("Router20 (2911) [free] menu only", menu)
         self.assertNotIn("2351", menu)
+        devices = [
+            {"index": 0, "name": "Router0", "model": "2911"},
+            {"index": 1, "name": "Router1", "model": "2911"},
+        ]
+        small = bridge.format_menu(devices, device_ports=1)
+        self.assertIn("Router0 (2911) [free] port 2331", small)
+        self.assertIn("Router1 (2911) [free] menu only", small)
+        self.assertNotIn("2332", small)
+        none = bridge.format_menu(devices, device_ports=0)
+        self.assertIn("Router0 (2911) [free] menu only", none)
+        self.assertNotIn("port 233", none)
 
     def test_redact_secrets_shapes(self):
         cases = [
@@ -188,6 +199,18 @@ class ReviewFixTest(unittest.TestCase):
             ("username admin secret 5 $1$abc", "$1$abc"),
             ("snmp-server community public RO", "public"),
             ("key-string hunter2", "hunter2"),
+            ("crypto isakmp key hunter2 address 10.0.0.1", "hunter2"),
+            ("crypto isakmp key 0 hunter2 address 10.0.0.1", "hunter2"),
+            ("radius-server key hunter2", "hunter2"),
+            ("radius-server key 7 hunter2", "hunter2"),
+            ("wpa-psk ascii 0 hunter2", "hunter2"),
+            ("wpa-psk ascii hunter2", "hunter2"),
+            ("pre-shared-key ascii hunter2", "hunter2"),
+            ("pre-shared-key hex hunter2", "hunter2"),
+            ("ntp authentication-key 1 md5 hunter2", "hunter2"),
+            ("ip ospf message-digest-key 1 md5 hunter2", "hunter2"),
+            ("vrrp 1 authentication hunter2", "hunter2"),
+            ("vrrp 1 authentication md5 key-string hunter2", "hunter2"),
         ]
         for command, secret in cases:
             redacted = bridge.redact_secrets(command)
@@ -195,6 +218,9 @@ class ReviewFixTest(unittest.TestCase):
             self.assertIn("<redacted>", redacted, command)
         self.assertEqual(bridge.redact_secrets("show clock"),
                          "show clock")
+        self.assertEqual(
+            bridge.redact_secrets("crypto key generate rsa"),
+            "crypto key generate rsa")
 
     def test_broadcast_targets_frozen_at_confirmation(self):
         session = self.open_session()
