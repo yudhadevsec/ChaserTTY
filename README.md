@@ -6,6 +6,9 @@ ChaserTTY lets you open the CLI of a simulated Packet Tracer device in PuTTY,
 like a real console cable. You type IOS commands in PuTTY, they run on the
 device inside Packet Tracer, and the output comes back to PuTTY.
 
+Set PuTTY local echo to Force off and local line editing to Force off
+before you connect. The bridge echoes what you type, like a real console.
+
 ## How it works
 
 ```text
@@ -70,11 +73,24 @@ a CLI, with name and model. Type the number and press Enter:
 Devices with a CLI:
   1. Router0 (2911)
   2. Switch0 (2960)
-Select device (number, Enter):
+Select device (number, Enter; r refresh):
 ```
 
+The menu checks the topology on its own. Add or remove a device in
+Packet Tracer while the menu is open and the list updates without
+restarting anything. Enter on an empty line, or `r`, refreshes at
+once. Fresh devices still at the initial configuration dialog are
+listed too. Inside a device nothing is disturbed; changes show when
+you return to the menu.
+
 Press Ctrl+] inside a session to return to the device menu and pick
-another device, without restarting the bridge or closing PuTTY.
+another device, without restarting the bridge or closing PuTTY. It
+works from any prompt: the pager, a running command, a question such
+as `Configuring from terminal, memory, or network [terminal]?`, and
+the `Password:` prompt. At `Password:`, Ctrl+C returns to the menu
+too, and a short hint says so. Typing `exit` there is a password
+attempt, like a real console. Passwords are never echoed on screen
+and never enter command history.
 Exiting twice does the same: the first `exit` from `Router#` logs the
 console out like a real console, Press RETURN lands back at `Router>`,
 and `exit` from there returns to the device menu. Command history is

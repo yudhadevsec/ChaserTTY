@@ -98,6 +98,32 @@ class OutputFilterTest(unittest.TestCase):
         self.assertEqual(f.prompt, "Router#")
         self.assertFalse(f.busy)
 
+    def test_configure_question_is_waiting_input(self):
+        f = bridge.OutputFilter()
+        f.expect_echo("conf")
+        f.feed("conf\nConfiguring from terminal, memory, or network "
+               "[terminal]? ")
+        self.assertTrue(f.waiting_input)
+        self.assertFalse(f.waiting_password)
+
+    def test_password_prompt_split_chunks(self):
+        f = bridge.OutputFilter()
+        f.expect_echo("banner-login")
+        f.feed("banner-login\nUser Access Verification\n\nPass")
+        self.assertFalse(f.waiting_password)
+        f.feed("word: ")
+        self.assertTrue(f.waiting_input)
+        self.assertTrue(f.waiting_password)
+        self.assertFalse(f.waiting_return)
+
+    def test_banner_press_return_before_password_not_logout(self):
+        f = bridge.OutputFilter()
+        f.expect_echo("banner-login")
+        f.feed("banner-login\nPress RETURN to get started.\n\n"
+               "Password: ")
+        self.assertTrue(f.waiting_password)
+        self.assertFalse(f.waiting_return)
+
     def test_repeated_prompt_chunk_dropped(self):
         f = bridge.OutputFilter()
         self.assertEqual(f.feed("done\nRouter#"), "done\nRouter#")
@@ -130,6 +156,17 @@ class LineEditorTest(unittest.TestCase):
         editor = self.editor()
         self.assertEqual(editor.feed(b"\x1e"), [("ctrl_shift_6", "")])
         self.assertEqual(editor.line, "")
+
+    def test_secret_line_never_echoes_or_enters_history(self):
+        editor = self.editor()
+        editor.secret = True
+        editor.record_history = False
+        items = editor.feed(b"testpass\x7fs\r")
+        sent = "".join(v for k, v in items if k == "send")
+        self.assertNotIn("testpas", sent)
+        self.assertEqual(items[-1], ("command", "testpass"))
+        self.assertEqual(editor.history, [])
+        self.assertFalse(editor.secret)
 
     def test_backspace_edits_line(self):
         editor = self.editor()
