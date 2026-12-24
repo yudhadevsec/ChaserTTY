@@ -129,6 +129,13 @@ class OutputFilter:
     def pager_active(self):
         return self._pager_waiting
 
+    @property
+    def more_shown(self):
+        # The marker is on screen and no page content or prompt has
+        # replaced it yet, so the device pager is still waiting for
+        # a key even if a stray chunk cleared _pager_waiting.
+        return self._more_shown
+
     def pager_key_sent(self):
         """A pager key (Space, Enter, q, Ctrl+C) went to the device.
 
@@ -202,14 +209,17 @@ class OutputFilter:
             self._pager_waiting = False
         # Trailing marker: the device pager is waiting for a key.
         # Chunk shape differs per device. The router sends
-        # " --More-- ", a switch can send " --More--\r\n" or extra
-        # trailing spaces. All of them count, and the marker is
-        # normalized to end the line so the wipe above erases it
-        # instead of a blank line below it. Missing this left the
-        # pager inactive in the bridge while the device waited, so
-        # Space, Enter, and Ctrl+C were typed into the line editor
-        # and queued output leaked back as invalid commands.
-        match = re.search(r"(?:^|[\r\n]) ?--More--[ \t]*\r?\n?$", text)
+        # " --More-- ", a switch can send " --More--\r\n", extra
+        # trailing spaces, or blank lines after the marker. Any
+        # whitespace after a line-start marker at the end of the
+        # chunk counts, and the marker is normalized to end the
+        # line so the wipe above erases it instead of a blank line
+        # below it. Missing this left the pager inactive in the
+        # bridge while the device waited, so Space, Enter, and
+        # Ctrl+C were typed into the line editor, queued output
+        # leaked back as invalid commands, or Enter was swallowed
+        # by the busy branch and the pager never advanced.
+        match = re.search(r"(?:^|[\r\n]) ?--More--[ \t\r\n]*$", text)
         if match:
             start = text.rfind("--More--", match.start())
             lead = " " if start > 0 and text[start - 1] == " " else ""
@@ -1097,12 +1107,18 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         if menu_mode and b"\x1d" in data and not out_filter.pager_active:
             back_to_menu()
             return
-        if pt is not None and out_filter.pager_active:
-            # The pager owns the keyboard: Space pages, Enter shows one
-            # more line, q quits, Ctrl+C interrupts. Rest is ignored,
-            # like a real IOS pager. Ignored input must not reach the
-            # line editor: queued there, it ran as commands once the
-            # prompt returned and output leaked back as invalid input.
+        if pt is not None and (out_filter.pager_active
+                               or out_filter.more_shown):
+            # The pager owns the keyboard while its marker is on
+            # screen: Space pages, Enter shows one more line, q
+            # quits, Ctrl+C interrupts. Rest is ignored, like a
+            # real IOS pager. Ignored input must not reach the line
+            # editor: queued there, it ran as commands once the
+            # prompt returned and output leaked back as invalid
+            # input. more_shown matters when a stray chunk cleared
+            # pager_active but the device still waits at --More--:
+            # without it Enter fell into the busy branch below,
+            # was ignored, and the pager never advanced.
             for byte in data:
                 if escape_pending:
                     enter_char(byte)

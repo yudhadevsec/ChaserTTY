@@ -31,11 +31,15 @@ with CRLF instead of a trailing space, which the bridge missed, so
 input at --More-- leaked back as invalid commands. The pager now
 owns the keyboard on both shapes, junk typed while paging or while
 output runs is ignored, Ctrl+C quits the pager clean, and
-Ctrl+Shift+6 then x aborts a domain lookup.
+Ctrl+Shift+6 then x aborts a domain lookup. A marker followed by
+blank lines also missed, so Enter at --More-- on show ip int br
+never advanced; any whitespace after the marker now counts, the
+pager keeps the keyboard while its marker is on screen, and Enter
+shows one more line on router and switch.
 
 ## Tested
 
-- 71 tests pass without Packet Tracer. The headless PuTTY harness now
+- 74 tests pass without Packet Tracer. The headless PuTTY harness now
   runs a fake topology with a power device, Router0, and Switch0:
   the menu lists only CLI devices, an invalid choice shows the menu
   again, Switch0 paging leaves no --More-- behind, Tab, ? help, and
