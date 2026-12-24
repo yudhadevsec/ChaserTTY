@@ -78,6 +78,10 @@ class ConsoleServerTest(unittest.TestCase):
         self.assertTrue(session.wait_screen("C:\\>"))
         session.type("ipconfig\r")
         self.assertTrue(session.wait_screen("IPv4 Address: 0.0.0.0"))
+        time.sleep(0.5)
+        # One prompt for the typed command, one fresh prompt after.
+        self.assertEqual(session.screen().count("C:\\>"), 2,
+                         session.screen())
         session.type("exit\r")
         self.assertTrue(session.wait_screen("Select device"))
 

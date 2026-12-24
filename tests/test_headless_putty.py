@@ -33,6 +33,11 @@ class Terminal:
         for char in text:
             if self._esc:
                 self._esc += char
+                if self._esc.startswith("\x1b]"):
+                    # OSC sequence, ends at BEL.
+                    if char == "\x07":
+                        self._esc = ""
+                    continue
                 if char.isalpha() or char == "~":
                     self._escape(self._esc)
                     self._esc = ""
@@ -245,8 +250,11 @@ class FakeIOS:
         dev.setdefault("commands", []).append(command)
         if dev["mode"] == "pc":
             if command.strip() == "ipconfig":
-                self._output(conn, f"{command}\nIPv4 Address: 0.0.0.0\n"
-                                   f"{self.prompt_of(dev)}")
+                # Real PC shape: blank lines and a prompt with a
+                # trailing space, sometimes repeated.
+                self._output(conn, f"{command}\n\nIPv4 Address: 0.0.0.0\n"
+                                   f"\n{self.prompt_of(dev)} \n"
+                                   f"{self.prompt_of(dev)} ")
             elif command.strip().startswith("ping"):
                 self._output(conn, f"{command}\nReply from 127.0.0.1: "
                                    f"bytes=32\n{self.prompt_of(dev)}")

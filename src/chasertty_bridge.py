@@ -406,6 +406,10 @@ class OutputFilter:
         # Collapse "Router#\n\nRouter#" and "Router#Router#" at line ends.
         text = re.sub(r"([A-Za-z0-9_.-]+(?:\([^)]*\))?[#>])[ \t]*(?:\r?\n[ \t]*){1,3}\1(?=$|\r|\n)",
                       r"\1", text)
+        # Same for a PC prompt, which carries a trailing space:
+        # "C:\> \n\nC:\> " after ipconfig is one prompt, not two.
+        text = re.sub(r"([A-Za-z]:\\[^>\n]*>)[ \t]*(?:\r?\n[ \t]*){1,3}\1[ \t]*(?=$|\r|\n)",
+                      r"\1 ", text)
         # Prompt followed by a syslog line in the same chunk, e.g.
         # Ctrl+Z: "^Z\nRouter#\n%SYS-5-CONFIG_I: ...\n". The prompt
         # still counts, and it is redrawn after the syslog line like
@@ -1168,7 +1172,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                       "reported an error.\r\n")
         if not was_busy and not out_filter.pager_active \
                 and cleaned.strip() \
-                and not cleaned.rstrip("\r\n").endswith(editor.prompt):
+                and not cleaned.rstrip("\r\n ").endswith(editor.prompt):
             # Async output while idle, e.g. a syslog line. Print it on
             # its own line, then redraw prompt and the typed line.
             cleaned = "\r\n" + cleaned.lstrip("\r\n")
@@ -1505,9 +1509,13 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
             editor.secret = out_filter.waiting_password
             editor.record_history = False
         if selected_pc:
-            # CMD look: black background, light grey text. Reset on
-            # the way back to the menu so PuTTY colors return.
-            safe_send("\x1b[40m\x1b[37m\x1b[2J\x1b[H")
+            # CMD look: black background, light grey text. SGR 40
+            # alone only paints cells that get written, leaving the
+            # rest of the PuTTY window its own grey, so also set
+            # the window background itself with OSC 11 and clear.
+            # Reset both on the way back to the menu.
+            safe_send("\x1b]11;#000000\x07\x1b[40m\x1b[37m"
+                      "\x1b[2J\x1b[H")
         safe_send(f"ChaserTTY {__version__} {verb} {name} "
                   "(Packet Tracer IPC)\r\n")
         if menu_mode and not selected_pc:
@@ -1540,7 +1548,9 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         nonlocal line, line_uuid, selected, selected_name, menu_input
         nonlocal escape_pending, next_menu_refresh, out_filter, selected_pc
         if selected_pc:
-            safe_send("\x1b[0m")
+            # Restore PuTTY window background and colors, clear so
+            # no black box is left behind the menu.
+            safe_send("\x1b]111\x07\x1b[0m\x1b[2J\x1b[H")
         if selected_name:
             registry.release(selected_name, session_id)
         selected_pc = False
