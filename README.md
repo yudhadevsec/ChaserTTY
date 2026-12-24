@@ -118,7 +118,7 @@ PC commands. `ipconfig` and `ping` are proven live; other PC
 commands depend on the simulated PC. This is the
 Packet Tracer PC, never your Windows CMD. The black background
 covers the whole window: after a resize or maximize it repaints
-within about two seconds, no keypress needed. The text grid itself
+right away, no keypress needed. The text grid itself
 follows your PuTTY Window setting (80x24 in the tested setup), so
 long lines still wrap there. Colors reset when you return to the
 menu. `exit` or Ctrl+] leaves the PC.

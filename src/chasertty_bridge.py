@@ -86,9 +86,12 @@ DEVICE_PORT_COUNT = 20  # direct ports cover topology indexes 0-19
 # every row: PuTTY fills from there to the window edge with the
 # current background, even outside the grid. Erase below the cursor
 # fills the area under the prompt the same way. So the re-assert
-# below paints both, when the PC prompt returns and periodically
-# while idle, and a resize turns black within the interval with no
-# keypress needed. Raw TCP gives no resize event. Trade-off, seen
+# below paints both when the PC prompt returns. While idle at the
+# prompt the bridge polls the window size with CSI 18t, which real
+# PuTTY Raw answers, and repaints as soon as the size changes, so
+# a resize turns black in about one short poll interval with no
+# keypress needed. A slow timer paint remains as fallback for a
+# terminal that never answers. Trade-off, seen
 # in the probe: a character sitting in column 80 of a full line is
 # erased by the paint, so PC banner lines stay under 80 columns.
 PC_BG_ON = ("\x1b]4;258;rgb:0000/0000/0000\x07"
@@ -100,7 +103,45 @@ PC_BG_PAINT = ("\x1b7\x1b[40m"
                + "\x1b8" + PC_BG_ON + "\x1b[J")
 PC_BG_OFF = ("\x1b]104;258\x07\x1b]104;259\x07"
              "\x1b]111\x07\x1b[0m")
-PC_BG_REASSERT_INTERVAL = 2.0  # seconds, idle PC session only
+PC_BG_REASSERT_INTERVAL = 2.0  # fallback, idle PC session only
+# Real PuTTY Raw answers CSI 18t with CSI 8;rows;cols t, probed
+# 2026-12-24. Polling that at the idle PC prompt detects a resize
+# in about one interval instead of waiting for the fallback paint.
+PC_SIZE_QUERY = "\x1b[18t"
+PC_SIZE_POLL_INTERVAL = 0.05  # seconds, idle PC prompt only
+
+
+class WindowSizeParser:
+    """Strip terminal window-size replies from client input.
+
+    PuTTY answers CSI 18t with ESC [ 8 ; rows ; cols t. That reply
+    is terminal protocol, not typing: it must never reach the line
+    editor, history, or the device. Replies can split across TCP
+    packets, so a trailing partial reply is held until the next
+    packet decides it. Everything else passes through unchanged.
+    """
+
+    _REPLY = re.compile(rb"\x1b\[8;(\d{1,4});(\d{1,4})t")
+    _PARTIAL = re.compile(rb"\x1b(?:\[(?:8(?:;\d{0,4}(?:;\d{0,4})?)?)?)?$")
+
+    def __init__(self):
+        self._held = b""
+
+    def feed(self, data):
+        data = self._held + data
+        self._held = b""
+        sizes = []
+
+        def take(match):
+            sizes.append((int(match.group(1)), int(match.group(2))))
+            return b""
+
+        data = self._REPLY.sub(take, data)
+        partial = self._PARTIAL.search(data)
+        if partial:
+            self._held = data[partial.start():]
+            data = data[:partial.start()]
+        return data, sizes
 
 
 def device_port(index, count=DEVICE_PORT_COUNT):
@@ -1163,6 +1204,10 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
     menu_buffer = bytearray()  # typed while the menu reconnects
     next_menu_refresh = 0.0
     next_pc_bg_reassert = 0.0
+    next_pc_size_poll = 0.0
+    pc_window_size = None  # last (rows, cols) PuTTY reported
+    pc_resize_pending = False  # size changed, paint when safe
+    size_parser = WindowSizeParser()
     password_hint_shown = False
     histories = {}
     saved_states = {}  # device name -> prompt state left via Ctrl+]
@@ -1173,6 +1218,27 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
     waiting_announced = False
     last_wait_reason = ""
     retry_at = 0.0
+
+    def pc_idle():
+        """Safe moment for size polling and background paint."""
+        return (selected_pc and line is not None
+                and not out_filter.busy
+                and not out_filter.pager_active
+                and not out_filter.more_shown
+                and not out_filter.pager_seen
+                and not out_filter.waiting_input
+                and not out_filter.waiting_password
+                and not out_filter.waiting_return
+                and not editor.line)
+
+    def pc_paint_if_safe():
+        nonlocal pc_resize_pending, next_pc_bg_reassert
+        if not pc_resize_pending or not pc_idle():
+            return
+        pc_resize_pending = False
+        next_pc_bg_reassert = time.monotonic() \
+            + PC_BG_REASSERT_INTERVAL
+        safe_send(PC_BG_PAINT)
 
     def forward(text):
         nonlocal password_hint_shown
@@ -1501,6 +1567,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         """Open device index on the current PT connection. True on success."""
         nonlocal line, line_uuid, selected, selected_name, escape_pending
         nonlocal password_hint_shown, selected_pc
+        nonlocal pc_window_size, pc_resize_pending, next_pc_size_poll
         escape_pending = False
         password_hint_shown = False
         try:
@@ -1517,6 +1584,9 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
             registry.release(selected_name, session_id)
         selected, selected_name = index, name
         selected_pc = is_pc_prompt(prompt)
+        pc_window_size = None
+        pc_resize_pending = False
+        next_pc_size_poll = 0.0
         line, line_uuid = new_line, new_uuid
         state = saved_states.pop(name, None)
         if state:
@@ -1590,6 +1660,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
     def back_to_menu():
         nonlocal line, line_uuid, selected, selected_name, menu_input
         nonlocal escape_pending, next_menu_refresh, out_filter, selected_pc
+        nonlocal pc_window_size, pc_resize_pending
         if selected_pc:
             # Restore PuTTY window background and colors, clear so
             # no black box is left behind the menu.
@@ -1597,6 +1668,8 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         if selected_name:
             registry.release(selected_name, session_id)
         selected_pc = False
+        pc_window_size = None
+        pc_resize_pending = False
         config_lines.clear()
         escape_pending = False
         if selected_name:
@@ -1683,7 +1756,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                 menu_input += chr(byte)
                 safe_send(chr(byte))
 
-    def process_input(data):
+    def process_input_clean(data):
         nonlocal escape_pending
         if line is None:
             if pt is not None:
@@ -1698,11 +1771,11 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
             # and there was no way back to the device menu.
             head, _, tail = data.partition(b"\x1d")
             if head:
-                process_input(head)
+                process_input_clean(head)
             if line is not None:
                 back_to_menu()
             if tail:
-                process_input(tail)
+                process_input_clean(tail)
             return
         if menu_mode and out_filter.waiting_password and b"\x03" in data:
             # Ctrl+C at Password: returns to the menu, like Ctrl+].
@@ -1711,11 +1784,11 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
             # the password prompt Ctrl+C keeps its normal meaning.
             head, _, tail = data.partition(b"\x03")
             if head:
-                process_input(head)
+                process_input_clean(head)
             if line is not None and out_filter.waiting_password:
                 back_to_menu()
             if tail:
-                process_input(tail)
+                process_input_clean(tail)
             return
         if escape_pending:
             # Byte after Ctrl+Shift+6, usually x. It belongs to the
@@ -1723,7 +1796,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
             enter_char(data[0])
             escape_pending = False
             if len(data) > 1:
-                process_input(data[1:])
+                process_input_clean(data[1:])
             return
         if pt is not None and (out_filter.pager_active
                                or out_filter.more_shown
@@ -1797,9 +1870,21 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                 enter_char(0x1E)
                 escape_pending = True
             if tail:
-                process_input(tail)
+                process_input_clean(tail)
             return
         process_items(editor.feed(data))
+
+    def process_input(data):
+        nonlocal pc_window_size, pc_resize_pending
+        clean, sizes = size_parser.feed(data)
+        for size in sizes:
+            if selected_pc and size != pc_window_size:
+                if pc_window_size is not None:
+                    pc_resize_pending = True
+                pc_window_size = size
+        if clean:
+            process_input_clean(clean)
+        pc_paint_if_safe()
 
     wake_echo = False  # queued command still needs its echo after wake
 
@@ -1935,7 +2020,8 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                                 selected_name = ""
                             retry_at = time.monotonic() + delay
             try:
-                data = incoming.get(timeout=0.1)
+                data = incoming.get(
+                    timeout=0.02 if pc_idle() else 0.1)
             except queue.Empty:
                 data = b""
             if data is None:
@@ -1944,19 +2030,23 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                                   "for Packet Tracer")
                 return
             try:
-                if selected_pc and line is not None \
-                        and not out_filter.busy \
-                        and not out_filter.pager_active \
-                        and not out_filter.waiting_input \
-                        and not editor.line \
+                if pc_idle() and time.monotonic() \
+                        >= next_pc_size_poll:
+                    # Ask PuTTY its size. The reply is parsed in
+                    # process_input and a changed size repaints at
+                    # once, so maximize adapts in about one poll
+                    # interval. Guarded to the idle PC prompt: no
+                    # query while busy, paging, at a question, or
+                    # with a half-typed line, and never in the menu
+                    # or a router session.
+                    next_pc_size_poll = time.monotonic() \
+                        + PC_SIZE_POLL_INTERVAL
+                    safe_send(PC_SIZE_QUERY)
+                pc_paint_if_safe()
+                if pc_idle() \
                         and time.monotonic() >= next_pc_bg_reassert:
-                    # Idle at the PC prompt. Raw TCP never reports a
-                    # resize, so re-assert the black background on a
-                    # timer: maximize the window and the new area
-                    # turns black within the interval, no keypress
-                    # needed. Erase below the cursor only, the
-                    # prompt and output above stay untouched, and a
-                    # typed line is never erased (guard above).
+                    # Fallback for a terminal that never answers
+                    # the size query: re-assert on a slow timer.
                     next_pc_bg_reassert = time.monotonic() \
                         + PC_BG_REASSERT_INTERVAL
                     safe_send(PC_BG_PAINT)

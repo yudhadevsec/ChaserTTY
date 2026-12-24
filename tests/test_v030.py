@@ -100,10 +100,14 @@ class ConsoleServerTest(unittest.TestCase):
         self.assertTrue(session.wait_screen("IPv4 Address: 0.0.0.0"))
         time.sleep(0.5)
         # Maximize: newly exposed rows and columns turn black too,
-        # output and the fresh prompt survive the resize.
+        # output and the fresh prompt survive the resize. Size
+        # polling must adapt in well under the old 1-2 second
+        # fallback paint interval.
+        started = time.monotonic()
         session.resize(40, 120)
-        self.assertTrue(session.wait_background("black"),
+        self.assertTrue(session.wait_background("black", timeout=0.6),
                         session.screen())
+        self.assertLess(time.monotonic() - started, 0.6)
         self.assertEqual(session.screen().count("C:\\>"), 2,
                          session.screen())
         self.assertIn("IPv4 Address: 0.0.0.0", session.screen())

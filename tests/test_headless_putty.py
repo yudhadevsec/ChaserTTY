@@ -631,6 +631,7 @@ class PuttySession:
             daemon=True).start()
 
     def _pump(self):
+        held = b""
         try:
             while True:
                 data = self.sock.recv(65536)
@@ -638,6 +639,14 @@ class PuttySession:
                     return
                 with self._lock:
                     self.term.feed(data.decode("utf-8", errors="replace"))
+                    rows, cols = self.term.rows, self.term.cols
+                # Real PuTTY Raw answers CSI 18t with its size.
+                held += data
+                queries = held.count(b"\x1b[18t")
+                held = held[-4:]
+                for _ in range(queries):
+                    self.sock.sendall(
+                        f"\x1b[8;{rows};{cols}t".encode())
         except OSError:
             pass
 
