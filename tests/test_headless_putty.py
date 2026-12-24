@@ -151,7 +151,7 @@ class FakeIOS:
              "marker_style": "space"},
             {"name": "Switch0", "model": "2960", "cli": True,
              "mode": "user", "line_text": "", "pager_page": 0,
-             "marker_style": "crlf"},
+             "marker_style": "space"},
         ]
 
     def prompt_of(self, dev):
@@ -208,6 +208,14 @@ class FakeIOS:
             [103, 0, 0, 0, "outputWritten", 0, text]))
 
     def _marker(self, conn, dev=None):
+        self._marker_once(conn, dev)
+        if dev is not None and dev.get("repeat_marker"):
+            # Same marker chunk again while it is already on screen.
+            # This used to clear the bridge pager state, so Enter
+            # was swallowed and only Ctrl+C still worked.
+            self._marker_once(conn, dev)
+
+    def _marker_once(self, conn, dev=None):
         if self.marker_split == "early":
             self._output(conn, " --")
             time.sleep(0.02)
@@ -219,10 +227,8 @@ class FakeIOS:
         elif dev is not None and dev.get("pager_marker"):
             self._output(conn, dev["pager_marker"])
         elif dev is not None and dev.get("marker_style") == "crlf":
-            # Switch chunk shape from the real lab report: the marker
-            # chunk ends with CRLF, not a trailing space. The bridge
-            # used to miss it, so the pager never owned the keyboard
-            # and input leaked back as invalid commands.
+            # Defensive shape only. The marker captured live on a
+            # 2960 switch is " --More-- ", one chunk, like a router.
             self._output(conn, " --More--\r\n")
         else:
             self._output(conn, " --More-- ")
@@ -325,7 +331,7 @@ class FakeIOS:
         if dev["pager_page"] and dev.get("pager_kind") == "ipintbr":
             if byte in (13, 10):  # Enter: exactly one more line
                 line = dev["pager_lines"].pop(0)
-                self._output(conn, f"\n{line}\n")
+                self._output(conn, f"{line}\n")
                 if dev["pager_lines"]:
                     self._marker(conn, dev)
                 else:
@@ -366,7 +372,8 @@ class FakeIOS:
                         self._output(conn, f"Configuration register is "
                                            f"0x2102\n{self.prompt_of(dev)}")
             elif byte in (13, 10):  # Enter: one more line, marker again
-                self._output(conn, "\nOne more line\n")
+                # Captured live: line chunk, then " --More-- " chunk.
+                self._output(conn, "One more line\n")
                 self._marker(conn, dev)
             elif byte in (113, 3):  # q or Ctrl+C quits the pager
                 dev["pager_page"] = 0
@@ -816,6 +823,48 @@ class DeviceMenuTest(unittest.TestCase):
                         "\n" + self.putty.screen())
         self.putty.settle()
         self.assertNotIn("--More--", self.putty.full_text())
+
+    def test_switch_pager_repeated_marker_enter_advances(self):
+        # Real lab bug, Switch4 2960: show interfaces stopped at
+        # --More--, Enter repeatedly never advanced, Ctrl+C worked.
+        # Raw chunks captured live: marker " --More-- " alone, Enter
+        # answers one line chunk then the marker chunk again. A
+        # repeated marker chunk must not clear the pager state.
+        self.fake.devices[2]["repeat_marker"] = True
+        self.putty.select(2)
+        self.assertTrue(self.putty.wait_screen("connected to Switch0"))
+        self.putty.type("enable\r")
+        self.assertTrue(self.putty.wait_cursor("Switch#"),
+                        "\n" + self.putty.screen())
+        self.putty.type("show interfaces\r")
+        self.assertTrue(self.putty.wait_screen("--More--"))
+        self.putty.settle()
+        # CRLF is one Enter: exactly one more line, marker back.
+        self.putty.type(b"\r\n")
+        self.assertTrue(self.putty.wait_screen("One more line"))
+        self.assertTrue(self.putty.wait_screen("--More--"))
+        self.putty.settle()
+        self.assertEqual(
+            self.putty.full_text().count("One more line"), 1,
+            "\n" + self.putty.full_text())
+        # Enter again still advances, state was not cleared.
+        self.putty.type(b"\r")
+        self.putty.settle()
+        self.assertEqual(
+            self.putty.full_text().count("One more line"), 2,
+            "\n" + self.putty.full_text())
+        # Space pages, q quits clean, no marker left behind.
+        self.putty.type(" ")
+        self.assertTrue(self.putty.wait_screen("FastEthernet0/2"))
+        self.putty.settle()
+        self.putty.type("q")
+        self.assertTrue(self.putty.wait_cursor("Switch#"),
+                        "\n" + self.putty.screen())
+        self.putty.settle()
+        text = self.putty.full_text()
+        self.assertNotIn("--More--", text, "\n" + text)
+        self.assertNotIn("Invalid input", text, "\n" + text)
+        self.assertNotIn("Translating", text, "\n" + text)
 
     def test_router_pager_enter_and_q(self):
         self.putty.select(1)

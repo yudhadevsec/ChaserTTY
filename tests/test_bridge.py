@@ -360,6 +360,39 @@ class PagerCleanupExtraTest(unittest.TestCase):
             self.assertIn("FastEthernet0/23", shown)
             self.assertTrue(f.pager_active, repr(shown))
 
+    def test_repeated_marker_chunk_keeps_pager(self):
+        # Captured live on Switch4, a 2960-24TT: page lines arrive
+        # one chunk each ending "\n", the marker is its own chunk
+        # " --More-- ", Enter answers one line chunk then the
+        # marker chunk again. A repeated marker chunk while the
+        # marker is already shown must keep the pager state, or
+        # the next Enter is swallowed and only Ctrl+C works.
+        f = bridge.OutputFilter()
+        f.expect_echo("show interfaces")
+        self.assertEqual(f.feed("show interfaces\n"), "")
+        f.feed("     0 output buffer failures\n")
+        self.assertEqual(f.feed(" --More-- "), " --More-- ")
+        self.assertTrue(f.pager_active)
+        self.assertTrue(f.pager_seen)
+        # Marker again, no content between: still waiting, no redraw.
+        self.assertEqual(f.feed(" --More-- "), "")
+        self.assertTrue(f.pager_active)
+        self.assertTrue(f.more_shown)
+        self.assertTrue(f.pager_seen)
+        # Enter answer: one line chunk, marker chunk, pager waits.
+        f.pager_key_sent()
+        shown = f.feed(
+            "     0 output errors, 0 collisions, 10 interface resets\n")
+        self.assertTrue(shown.startswith("\r\x1b[K"), repr(shown))
+        self.assertEqual(f.feed(" --More-- "), " --More-- ")
+        self.assertTrue(f.pager_active)
+        # q answer: lone newline, prompt chunk, pager is over.
+        f.pager_key_sent()
+        self.assertEqual(f.feed("\n"), "")
+        self.assertEqual(f.feed("Switch#"), "\r\x1b[KSwitch#")
+        self.assertFalse(f.pager_active)
+        self.assertFalse(f.pager_seen)
+
     def test_pager_key_sent_releases_keyboard(self):
         f = bridge.OutputFilter()
         f.feed("page one\n --More--\r\n")

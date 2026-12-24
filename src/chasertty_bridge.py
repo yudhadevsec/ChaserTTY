@@ -91,6 +91,7 @@ class OutputFilter:
         self._pager_pending = ""  # partial --More-- marker split over chunks
         self._more_shown = False  # pager marker is on screen, needs wipe
         self._pager_waiting = False  # device pager owns the keyboard
+        self._pager_seen = False  # marker seen since the last prompt
         self.prompt = ""       # current device prompt, e.g. Router#
         self.waiting_input = False  # device asked a question, e.g. Password:
         self.waiting_return = False  # logged out, Press RETURN to start
@@ -135,6 +136,15 @@ class OutputFilter:
         # replaced it yet, so the device pager is still waiting for
         # a key even if a stray chunk cleared _pager_waiting.
         return self._more_shown
+
+    @property
+    def pager_seen(self):
+        # A marker arrived since the last prompt. The device is in
+        # its pager until a prompt comes back, even if a repeated
+        # marker or stray chunk cleared the flags above. Without
+        # this, Enter fell into the busy branch, was ignored, and
+        # the pager never advanced while Ctrl+C still worked.
+        return self._pager_seen
 
     def pager_key_sent(self):
         """A pager key (Space, Enter, q, Ctrl+C) went to the device.
@@ -192,6 +202,19 @@ class OutputFilter:
         text = re.sub(r"(^|[\r\n]) ?--More--[ \t]*\r?\n(?=\S)", r"\1", text)
         text = re.sub(r"(^|[\r\n]) ?--More--(?=\S)", r"\1", text)
         text = self._dedupe_prompt(text)
+        if text.strip() == "--More--":
+            # Marker chunk on its own, the shape captured live on a
+            # 2960 switch: " --More-- ". If it arrives again while
+            # the marker is already on screen, the device pager is
+            # still waiting. Wiping and reprinting it used to clear
+            # the pager flags, because the wipe prefix broke the
+            # trailing-marker match below, so the next Enter was
+            # swallowed by the busy branch and never advanced.
+            already_shown = self._more_shown
+            self._more_shown = True
+            self._pager_waiting = True
+            self._pager_seen = True
+            return "" if already_shown else " --More-- "
         if self._more_shown:
             if not text.strip():
                 if had_erase:
@@ -226,6 +249,7 @@ class OutputFilter:
             text = text[:start - len(lead)] + lead + "--More-- "
             self._more_shown = True
             self._pager_waiting = True
+            self._pager_seen = True
         else:
             self._pager_waiting = False
         tail = text.rstrip("\r\n").rsplit("\n", 1)[-1]
@@ -259,6 +283,7 @@ class OutputFilter:
             self._last_prompt = match.group(1)
             self.prompt = match.group(1)
             self._awaiting = False
+            self._pager_seen = False
             self.waiting_return = False
             if not text.endswith("\n"):
                 text += "\n"
@@ -270,6 +295,7 @@ class OutputFilter:
             self._last_prompt = stripped
             self.prompt = stripped
             self._awaiting = False
+            self._pager_seen = False
             self.waiting_return = False
             return text
         if not stripped:
@@ -279,6 +305,7 @@ class OutputFilter:
             self._last_prompt = tail
             self.prompt = tail
             self._awaiting = False
+            self._pager_seen = False
             self.waiting_return = False
         return text
 
@@ -1108,17 +1135,22 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
             back_to_menu()
             return
         if pt is not None and (out_filter.pager_active
-                               or out_filter.more_shown):
+                               or out_filter.more_shown
+                               or out_filter.pager_seen):
             # The pager owns the keyboard while its marker is on
             # screen: Space pages, Enter shows one more line, q
             # quits, Ctrl+C interrupts. Rest is ignored, like a
             # real IOS pager. Ignored input must not reach the line
             # editor: queued there, it ran as commands once the
             # prompt returned and output leaked back as invalid
-            # input. more_shown matters when a stray chunk cleared
-            # pager_active but the device still waits at --More--:
-            # without it Enter fell into the busy branch below,
-            # was ignored, and the pager never advanced.
+            # input. more_shown and pager_seen matter when a stray
+            # or repeated marker chunk cleared pager_active but the
+            # device still waits at --More--: without them Enter
+            # fell into the busy branch below, was ignored, and
+            # the pager never advanced while Ctrl+C still worked.
+            # Keypad Enter can arrive as ESC O M; it is still Enter.
+            data = data.replace(b"\x1bOM", b"\r")
+            previous = None
             for byte in data:
                 if escape_pending:
                     enter_char(byte)
@@ -1135,10 +1167,14 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                         safe_send("^C")
                     enter_char(byte)
                     out_filter.pager_key_sent()
-                elif byte == 10:
+                elif byte == 10 and previous != 13:
+                    # LF alone is Enter. CRLF is one Enter, not two:
+                    # the CR above already advanced one line, and a
+                    # raw LF sent to the device quits its pager.
                     out_filter.expect_echo("")
                     enter_char(13)
                     out_filter.pager_key_sent()
+                previous = byte
             return
         if pt is not None and out_filter.busy \
                 and not out_filter.waiting_input \

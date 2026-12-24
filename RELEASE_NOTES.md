@@ -26,38 +26,41 @@ commands, clean --More-- pager, arrow-key history, Tab completion and
 ? help from Packet Tracer itself, line editing, exit logout with Press
 RETURN, and fatal errors that stay on screen until Enter.
 
-Fixes from real switch testing: the switch pager marker chunk ends
-with CRLF instead of a trailing space, which the bridge missed, so
-input at --More-- leaked back as invalid commands. The pager now
-owns the keyboard on both shapes, junk typed while paging or while
-output runs is ignored, Ctrl+C quits the pager clean, and
-Ctrl+Shift+6 then x aborts a domain lookup. A marker followed by
-blank lines also missed, so Enter at --More-- on show ip int br
-never advanced; any whitespace after the marker now counts, the
-pager keeps the keyboard while its marker is on screen, and Enter
-shows one more line on router and switch.
+Fixes from real switch testing: at --More-- on a 2960 switch, Enter
+repeatedly never advanced and only Ctrl+C worked. Raw chunks were
+captured live on that switch: output lines arrive one chunk each,
+the marker is its own chunk " --More-- ", and Enter answers one
+line chunk then the marker chunk again. A repeated marker chunk
+while the marker was already on screen cleared the bridge pager
+state, so the next Enter was swallowed. The pager state now holds
+until a prompt returns, CRLF counts as one Enter, junk typed while
+paging is ignored, Ctrl+C quits the pager clean, and Ctrl+Shift+6
+then x aborts a domain lookup.
 
 ## Tested
 
-- 74 tests pass without Packet Tracer. The headless PuTTY harness now
-  runs a fake topology with a power device, Router0, and Switch0:
-  the menu lists only CLI devices, an invalid choice shows the menu
-  again, Switch0 paging leaves no --More-- behind, Tab, ? help, and
-  arrow history work on the switch, Ctrl+] switches devices with
-  history kept per device, and exit twice returns to the menu. The
-  switch harness now uses the CRLF marker chunk from the real lab:
-  junk typed at --More-- does not leak, Ctrl+C quits paging clean,
-  and Ctrl+Shift+6 then x aborts a domain lookup. All v0.1.3
-  scenarios still pass.
+- 76 tests pass without Packet Tracer. The headless PuTTY harness runs
+  a fake topology with a power device, Router0, and Switch0: the menu
+  lists only CLI devices, an invalid choice shows the menu again,
+  Switch0 paging leaves no --More-- behind, Tab, ? help, and arrow
+  history work on the switch, Ctrl+] switches devices with history
+  kept per device, exit twice returns to the menu, junk typed at
+  --More-- does not leak, a repeated marker chunk keeps the pager,
+  CRLF advances exactly one line, Ctrl+C quits paging clean, and
+  Ctrl+Shift+6 then x aborts a domain lookup. All v0.1.3 scenarios
+  still pass.
 - Device listing was probed live on Packet Tracer 9.0.1: device count,
   name, and model read over IPC, Router0 prompt answered, the power
   distribution device has no command line and is skipped. The device
-  menu was tested by the user on Router0, Switch0, and Router1.
+  menu was tested by the user on three devices.
+- The pager fix was tested live on a 2960-24TT switch through a test
+  bridge port: show interfaces, Enter one line at a time, Space for
+  the next page, q back to a clean prompt.
 
 ## Not tested yet
 
-- The pager and domain lookup fixes above in a real PuTTY window on
-  the switch. They are harness-tested so far.
+- The pager fix in a real PuTTY window on the switch. Live testing so
+  far used a socket client on a test port, plus the harness.
 - PC command prompts. They need a different path and are planned for
   a later release.
 - Other Packet Tracer versions, and multiple simultaneous PuTTY
