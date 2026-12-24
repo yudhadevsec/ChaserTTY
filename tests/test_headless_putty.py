@@ -20,20 +20,77 @@ import chasertty_bridge as bridge  # noqa: E402
 
 
 class Terminal:
-    """Small VT emulator: grid, scrollback, cursor, ESC[K/D/C/2J/H."""
+    """Small VT emulator: grid, scrollback, cursor, ESC[K/D/C/2J/H.
+
+    Backgrounds are modelled the way real PuTTY 0.85 behaved in
+    the 2026-12-24 probe: OSC 4 palette and OSC 11 dynamic colour
+    changes are ignored, a default cell stays grey, cells exposed
+    by a resize start grey, and only SGR 40 erase paints black.
+    Erase-to-end-of-line from column 81 paints to the window edge
+    even outside an 80-column grid, which is the bridge paint.
+    """
 
     def __init__(self, rows=24, cols=80):
         self.rows, self.cols = rows, cols
         self.grid = [[" "] * cols for _ in range(rows)]
+        self.bg = [["default"] * cols for _ in range(rows)]
+        self.palette = {}  # OSC 4 overrides, 258 is default bg
+        self.cur_bg = None  # SGR background, None means default
         self.scrollback = []
         self.r = self.c = 0
+        self.saved = (0, 0)
         self._esc = ""
+
+    def effective_bg(self, row, col):
+        cell = self.bg[row][col]
+        if cell == "default":
+            return self.palette.get(258, "grey")
+        return cell
+
+    def all_background(self, color):
+        return all(self.effective_bg(r, c) == color
+                   for r in range(self.rows)
+                   for c in range(self.cols))
+
+    def resize(self, rows, cols):
+        """Grow or shrink like maximizing a PuTTY window."""
+        for r in range(min(rows, self.rows)):
+            if cols > self.cols:
+                self.grid[r] += [" "] * (cols - self.cols)
+                self.bg[r] += ["default"] * (cols - self.cols)
+            else:
+                self.grid[r] = self.grid[r][:cols]
+                self.bg[r] = self.bg[r][:cols]
+        while len(self.grid) < rows:
+            self.grid.append([" "] * cols)
+            self.bg.append(["default"] * cols)
+        self.grid = self.grid[:rows]
+        self.bg = self.bg[:rows]
+        self.rows, self.cols = rows, cols
+        self.r = min(self.r, rows - 1)
+        self.c = min(self.c, cols - 1)
+
+    def _osc(self, seq):
+        # Probed real PuTTY ignores OSC 4 and OSC 11 colour changes.
+        pass
 
     def feed(self, text):
         for char in text:
             if self._esc:
                 self._esc += char
-                if char.isalpha() or char == "~":
+                if self._esc.startswith("\x1b]"):
+                    # OSC sequence, ends at BEL.
+                    if char == "\x07":
+                        self._osc(self._esc)
+                        self._esc = ""
+                    continue
+                if self._esc in ("\x1b7", "\x1b8"):
+                    if self._esc == "\x1b7":
+                        self.saved = (self.r, self.c)
+                    else:
+                        self.r, self.c = self.saved
+                    self._esc = ""
+                elif char.isalpha() or char == "~":
                     self._escape(self._esc)
                     self._esc = ""
                 continue
@@ -54,13 +111,16 @@ class Terminal:
                     self.c = 0
                     self._newline()
                 self.grid[self.r][self.c] = char
+                self.bg[self.r][self.c] = self.cur_bg or "default"
                 self.c += 1
 
     def _newline(self):
         if self.r == self.rows - 1:
             self.scrollback.append("".join(self.grid[0]).rstrip())
             self.grid.pop(0)
+            self.bg.pop(0)
             self.grid.append([" "] * self.cols)
+            self.bg.append([self.cur_bg or "default"] * self.cols)
         else:
             self.r += 1
         self.c = 0
@@ -72,18 +132,43 @@ class Terminal:
         final = body[-1]
         params = body[1:-1]
         count = int(params) if params.isdigit() else 1
+        erase_bg = self.cur_bg or "default"
         if final == "K":
             for col in range(self.c, self.cols):
                 self.grid[self.r][col] = " "
+                self.bg[self.r][col] = erase_bg
         elif final == "D":
             self.c = max(0, self.c - count)
         elif final == "C":
             self.c = min(self.cols - 1, self.c + count)
-        elif final == "J":
+        elif final == "J" and params == "2":
             self.grid = [[" "] * self.cols for _ in range(self.rows)]
+            self.bg = [[erase_bg] * self.cols
+                       for _ in range(self.rows)]
             self.r = self.c = 0
+        elif final == "J":
+            # Erase below the cursor, prompt text before it stays.
+            for col in range(self.c, self.cols):
+                self.grid[self.r][col] = " "
+                self.bg[self.r][col] = erase_bg
+            for row in range(self.r + 1, self.rows):
+                self.grid[row] = [" "] * self.cols
+                self.bg[row] = [erase_bg] * self.cols
+        elif final == "m":
+            for param in params.split(";"):
+                if param in ("", "0"):
+                    self.cur_bg = None
+                elif param == "40":
+                    self.cur_bg = "black"
+                elif param == "49":
+                    self.cur_bg = None
         elif final == "H":
-            self.r = self.c = 0
+            parts = params.split(";")
+            if len(parts) == 2 and all(p.isdigit() for p in parts):
+                self.r = min(self.rows - 1, int(parts[0]) - 1)
+                self.c = min(self.cols - 1, int(parts[1]) - 1)
+            else:
+                self.r = self.c = 0
 
     def screen(self):
         lines = ["".join(row).rstrip() for row in self.grid]
@@ -152,9 +237,14 @@ class FakeIOS:
             {"name": "Switch0", "model": "2960", "cli": True,
              "mode": "user", "line_text": "", "pager_page": 0,
              "marker_style": "space"},
+            {"name": "PC0", "model": "PC-PT", "cli": True,
+             "mode": "pc", "line_text": "", "pager_page": 0,
+             "marker_style": "space"},
         ]
 
     def prompt_of(self, dev):
+        if dev["mode"] == "pc":
+            return "C:\\>"
         base = dev["name"].rstrip("0123456789")
         return {"user": f"{base}>", "priv": f"{base}#",
                 "config": f"{base}(config)#", "logout": "",
@@ -237,6 +327,20 @@ class FakeIOS:
 
     def _command(self, conn, dev, command):
         self.commands.append(command)
+        dev.setdefault("commands", []).append(command)
+        if dev["mode"] == "pc":
+            if command.strip() == "ipconfig":
+                # Real PC shape: blank lines and a prompt with a
+                # trailing space, sometimes repeated.
+                self._output(conn, f"{command}\n\nIPv4 Address: 0.0.0.0\n"
+                                   f"\n{self.prompt_of(dev)} \n"
+                                   f"{self.prompt_of(dev)} ")
+            elif command.strip().startswith("ping"):
+                self._output(conn, f"{command}\nReply from 127.0.0.1: "
+                                   f"bytes=32\n{self.prompt_of(dev)}")
+            else:
+                self._output(conn, f"{command}\n{self.prompt_of(dev)}")
+            return
         cmd = command.strip()
         if dev["mode"] == "logout":
             return  # logged out: commands do nothing, RETURN wakes it
@@ -312,7 +416,8 @@ class FakeIOS:
             dev["translating"] = True
             self._output(conn, f"{command}\nTranslating \"foobar\"..."
                                f"domain server (255.255.255.255)")
-        elif cmd == "enable":
+        elif cmd == "enable" or cmd.startswith("enable secret") \
+                or cmd.startswith("enable password"):
             dev["mode"] = "priv"
             self._output(conn, f"{command}\n{self.prompt_of(dev)}")
         elif cmd == "disable":
@@ -506,7 +611,7 @@ class FakeIOS:
 class PuttySession:
     """One bridge session driven through the terminal emulator."""
 
-    def __init__(self, fake):
+    def __init__(self, fake, **extra):
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
@@ -521,10 +626,12 @@ class PuttySession:
             target=bridge.handle_client,
             args=(accepted, None, "net.chasertty.bridge", "test-key"),
             kwargs={"pt_port": fake.port, "reconnect_delay": 0.05,
-                    "max_delay": 0.1, "menu_refresh_interval": 0.1},
+                    "max_delay": 0.1, "menu_refresh_interval": 0.1,
+                    **extra},
             daemon=True).start()
 
     def _pump(self):
+        held = b""
         try:
             while True:
                 data = self.sock.recv(65536)
@@ -532,6 +639,14 @@ class PuttySession:
                     return
                 with self._lock:
                     self.term.feed(data.decode("utf-8", errors="replace"))
+                    rows, cols = self.term.rows, self.term.cols
+                # Real PuTTY Raw answers CSI 18t with its size.
+                held += data
+                queries = held.count(b"\x1b[18t")
+                held = held[-4:]
+                for _ in range(queries):
+                    self.sock.sendall(
+                        f"\x1b[8;{rows};{cols}t".encode())
         except OSError:
             pass
 
@@ -583,6 +698,22 @@ class PuttySession:
     def cursor_line(self):
         with self._lock:
             return self.term.cursor_line()
+
+    def resize(self, rows, cols):
+        with self._lock:
+            self.term.resize(rows, cols)
+
+    def all_background(self, color):
+        with self._lock:
+            return self.term.all_background(color)
+
+    def wait_background(self, color, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.all_background(color):
+                return True
+            time.sleep(0.02)
+        return False
 
     def close(self):
         self.sock.close()
@@ -775,19 +906,19 @@ class DeviceMenuTest(unittest.TestCase):
             {"name": "Router1", "model": "ISR4321", "cli": True,
              "mode": "dialog", "line_text": "", "pager_page": 0,
              "marker_style": "space"})
-        self.assertTrue(self.putty.wait_screen("3. Router1 (ISR4321)"),
+        self.assertTrue(self.putty.wait_screen("4. Router1 (ISR4321)"),
                         "\n" + self.putty.full_text())
         # Manual refresh with r redraws the current list.
         before = self.putty.full_text().count("Select device")
         self.putty.type("r\r")
         self.assertTrue(self.putty.wait_count("Select device",
                                               before + 1))
-        # Removing Switch0 shifts the list, Router1 becomes number 2.
+        # Removing Switch0 shifts the list, Router1 becomes number 3.
         self.fake.devices = [d for d in self.fake.devices
                              if d["name"] != "Switch0"]
-        self.assertTrue(self.putty.wait_screen("2. Router1 (ISR4321)"),
+        self.assertTrue(self.putty.wait_screen("3. Router1 (ISR4321)"),
                         "\n" + self.putty.full_text())
-        self.putty.type("2\r")
+        self.putty.type("3\r")
         self.assertTrue(self.putty.wait_screen("connected to Router1"))
         self.assertTrue(self.putty.wait_screen("[yes/no]:"),
                         "\n" + self.putty.full_text())

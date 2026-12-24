@@ -98,6 +98,15 @@ class OutputFilterTest(unittest.TestCase):
         self.assertEqual(f.prompt, "Router#")
         self.assertFalse(f.busy)
 
+    def test_pc_prompt_is_not_waiting_input(self):
+        # Real PuTTY 2026-12-24: C:\> counted as an interactive
+        # question, so the idle background paint never fired at
+        # the first PC prompt and maximize stayed half grey.
+        f = bridge.OutputFilter()
+        f.feed("C:\\>")
+        self.assertFalse(f.waiting_input)
+        self.assertFalse(f.waiting_password)
+
     def test_configure_question_is_waiting_input(self):
         f = bridge.OutputFilter()
         f.expect_echo("conf")
@@ -128,6 +137,28 @@ class OutputFilterTest(unittest.TestCase):
         f = bridge.OutputFilter()
         self.assertEqual(f.feed("done\nRouter#"), "done\nRouter#")
         self.assertEqual(f.feed("\nRouter#"), "")
+
+
+class WindowSizeParserTest(unittest.TestCase):
+    def test_reply_stripped_and_size_reported(self):
+        parser = bridge.WindowSizeParser()
+        clean, sizes = parser.feed(b"pin\x1b[8;49;210tg")
+        self.assertEqual(clean, b"ping")
+        self.assertEqual(sizes, [(49, 210)])
+
+    def test_reply_split_across_packets(self):
+        parser = bridge.WindowSizeParser()
+        clean, sizes = parser.feed(b"ab\x1b[8;24;")
+        self.assertEqual((clean, sizes), (b"ab", []))
+        clean, sizes = parser.feed(b"80tcd")
+        self.assertEqual(clean, b"cd")
+        self.assertEqual(sizes, [(24, 80)])
+
+    def test_arrow_keys_pass_through(self):
+        parser = bridge.WindowSizeParser()
+        clean, sizes = parser.feed(b"\x1b[A\x1b[B")
+        self.assertEqual(clean, b"\x1b[A\x1b[B")
+        self.assertEqual(sizes, [])
 
 
 class LineEditorTest(unittest.TestCase):
