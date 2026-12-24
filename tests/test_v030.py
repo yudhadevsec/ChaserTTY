@@ -133,3 +133,132 @@ class ConsoleServerTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewFixTest(unittest.TestCase):
+    """Ghifari review of PR #4: ports, broadcast freeze, secrets, guards."""
+
+    def setUp(self):
+        self.fake = FakeIOS()
+        self.fake.start()
+        self.registry = bridge.SessionRegistry()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.sessions = []
+
+    def tearDown(self):
+        for session in self.sessions:
+            session.close()
+        self.fake.stop()
+        self.tmp.cleanup()
+
+    def open_session(self, **extra):
+        extra.setdefault("registry", self.registry)
+        extra.setdefault("log_dir", self.tmp.name)
+        session = PuttySession(self.fake, **extra)
+        self.sessions.append(session)
+        return session
+
+    def log_text(self):
+        return "".join(
+            open(os.path.join(self.tmp.name, name),
+                 encoding="utf-8").read()
+            for name in os.listdir(self.tmp.name)
+            if name.endswith(".log"))
+
+    def test_device_port_mapping_and_menu_cap(self):
+        self.assertEqual(bridge.device_port(0), 2331)
+        self.assertEqual(bridge.device_port(7), 2338)
+        self.assertEqual(bridge.device_port(19), 2350)
+        self.assertIsNone(bridge.device_port(20))
+        menu = bridge.format_menu([
+            {"index": 0, "name": "Router0", "model": "2911"},
+            {"index": 19, "name": "Router19", "model": "2911"},
+            {"index": 20, "name": "Router20", "model": "2911"},
+        ])
+        self.assertIn("Router0 (2911) [free] port 2331", menu)
+        self.assertIn("Router19 (2911) [free] port 2350", menu)
+        self.assertIn("Router20 (2911) [free] menu only", menu)
+        self.assertNotIn("2351", menu)
+
+    def test_redact_secrets_shapes(self):
+        cases = [
+            ("enable secret hunter2", "hunter2"),
+            ("enable password 0 hunter2", "hunter2"),
+            ("username admin password hunter2", "hunter2"),
+            ("username admin secret 5 $1$abc", "$1$abc"),
+            ("snmp-server community public RO", "public"),
+            ("key-string hunter2", "hunter2"),
+        ]
+        for command, secret in cases:
+            redacted = bridge.redact_secrets(command)
+            self.assertNotIn(secret, redacted, command)
+            self.assertIn("<redacted>", redacted, command)
+        self.assertEqual(bridge.redact_secrets("show clock"),
+                         "show clock")
+
+    def test_broadcast_targets_frozen_at_confirmation(self):
+        session = self.open_session()
+        session.select(1)
+        self.assertTrue(session.wait_screen("connected to Router0"))
+        session.type("!broadcast show clock\r")
+        self.assertTrue(session.wait_screen("Broadcast 'show clock'"))
+        self.assertTrue(session.wait_screen("Switch0"))
+        # A device added after the prompt must not join the send.
+        self.fake.devices.append(
+            {"name": "Router9", "model": "2911", "cli": True,
+             "mode": "user", "line_text": "", "pager_page": 0,
+             "marker_style": "space"})
+        session.type("yes\r")
+        self.assertTrue(session.wait_screen("Broadcast sent to: Switch0"))
+        self.assertNotIn("show clock",
+                         self.fake.devices[-1].get("commands", []))
+
+    def test_broadcast_locked_after_confirmation_is_skipped(self):
+        session = self.open_session()
+        session.select(1)
+        self.assertTrue(session.wait_screen("connected to Router0"))
+        session.type("!broadcast show clock\r")
+        self.assertTrue(session.wait_screen("Switch0"))
+        other = self.open_session()
+        other.select(2)
+        self.assertTrue(other.wait_screen("connected to Switch0"))
+        session.type("yes\r")
+        self.assertTrue(session.wait_screen("skipped: Switch0"))
+        self.assertNotIn(
+            "show clock", self.fake.devices[2].get("commands", []))
+
+    def test_send_and_manual_secrets_redacted_in_log(self):
+        path = os.path.join(self.tmp.name, "cfg.txt")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("enable secret file-secret\nshow clock\n")
+        session = self.open_session()
+        session.select(1)
+        self.assertTrue(session.wait_screen("connected to Router0"))
+        session.type("enable secret manual-secret\r")
+        time.sleep(0.5)
+        session.type(f"!send {path}\r")
+        self.assertTrue(session.wait_screen("Config file sent"))
+        time.sleep(0.3)
+        text = self.log_text()
+        self.assertIn("enable secret <redacted>", text)
+        self.assertNotIn("manual-secret", text)
+        self.assertNotIn("file-secret", text)
+
+    def test_bridge_commands_not_intercepted_on_pc_or_password(self):
+        session = self.open_session()
+        session.select(3)  # PC0
+        self.assertTrue(session.wait_screen("connected to PC0"))
+        session.type("!broadcast show clock\r")
+        time.sleep(0.5)
+        pc = self.fake.devices[3]
+        self.assertIn("!broadcast show clock", pc.get("commands", []))
+        session.type("\x1d")  # Ctrl+] back to menu
+        self.assertTrue(session.wait_screen("Select device"))
+        session.select(1)
+        self.assertTrue(session.wait_screen("connected to Router0"))
+        session.type("banner-login\r")
+        self.assertTrue(session.wait_screen("Password:"))
+        time.sleep(0.5)
+        session.type("!send whatever\r")
+        # Treated as a password attempt, not a bridge command.
+        self.assertTrue(session.wait_screen("Bad passwords"))

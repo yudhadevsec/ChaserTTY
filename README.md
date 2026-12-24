@@ -86,15 +86,21 @@ like a real console server. Two ways in:
 | Way | Port | Use |
 | --- | --- | --- |
 | Menu | 2323 | Pick a device by number, Ctrl+] returns here |
-| Device port | 2330 + topology index | Opens that device directly |
+| Device port | 2331 + topology index | Opens that device directly |
 
-The menu shows each device port. Save one PuTTY session per device
-with its name and port, for example Router0 on 2331. A device port
-follows the topology index, so it stays the same across bridge
-restarts while the topology order is unchanged. Adding, removing, or
-renaming a device can shift indexes; the menu always shows the
-current port. Duplicate names share one lock, rename devices to keep
-them apart.
+The menu shows each device port. Direct ports cover topology
+indexes 0-19 (ports 2331-2350); a device past that shows `menu
+only` and opens from the menu. Save one PuTTY session per device
+with its name and port, for example the device at index 0 on 2331.
+A device port follows the topology index, so it stays the same
+across bridge restarts while the topology order is unchanged.
+Renaming a device does not shift its index or port. Adding or
+removing devices can shift indexes; the menu always shows the
+current port. Lock, history, and transcript identity follow the
+device name, so a rename starts a fresh lock, history, and log
+file, and the old log stays under the old name. Duplicate names
+share one lock, history, and log; rename devices to keep them
+apart.
 
 Status in the menu is `free` or `in use`. One device takes one
 session: a second window is told the device is in use and cannot
@@ -108,27 +114,36 @@ its own device.
 
 PC and laptop command prompts are listed too. They open with a black
 background and light grey text, prompt `C:\>`, and run the simulated
-PC commands such as `ipconfig`, `ping`, and `tracert`. This is the
+PC commands. `ipconfig` and `ping` are proven live; other PC
+commands depend on the simulated PC. This is the
 Packet Tracer PC, never your Windows CMD. Colors reset when you
 return to the menu. `exit` or Ctrl+] leaves the PC.
 
-Every device session writes a transcript to `logs/` in the bridge
-folder, one file per device per day, timestamped. Passwords are
-never echoed, never enter history, and never reach the log. A config
-file you send can contain secrets and its lines do appear in the
-transcript, so treat the logs as sensitive.
+Every device session writes a transcript to `logs/` relative to
+the working folder the bridge was started from, one file per
+device per day, timestamped. Starting with `start_chasertty.bat`
+makes that the bridge folder. Password prompt input is never
+echoed, never enters history, and never reaches the log. Secret
+values in commands, such as `enable secret ...` or a config file
+line with a password, are redacted in the transcript and kept out
+of history; the rest of each sent line is recorded. Treat the
+logs as sensitive anyway.
 
 Two bridge commands work inside a router or switch session:
 
 - `!send C:\path\config.txt` sends the file line by line, waiting
-  for the prompt after each line. It stops at the first device error
-  and says so. Ctrl+C stops it too. Blank lines and lines starting
-  with `!` are skipped.
+  for the prompt after each line. It stops when device output
+  matches an IOS error pattern (`% Invalid`, `% Incomplete`,
+  `% Ambiguous`, `%Error`) and says so; other failures may not stop
+  it. Ctrl+C stops it too. Blank lines and lines starting with
+  `!` are skipped.
 - `!broadcast show clock` asks first, listing the target devices.
   Type `yes` to send, anything else cancels. It only targets free
   routers and switches, never PCs, never a device waiting at a
   `Password:` prompt, and reports sent and skipped per device.
-  Broadcast is never on by default.
+  Broadcast always asks for confirmation; there is no toggle to
+  turn that off. The target list is frozen when it asks, so only
+  the devices named in the confirmation can receive it.
 
 The menu checks the topology on its own. Add or remove a device in
 Packet Tracer while the menu is open and the list updates without

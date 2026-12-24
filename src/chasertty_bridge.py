@@ -72,7 +72,38 @@ def decode_payload(payload):
 
 PROMPT_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:\([^)]*\))?[#>]$")
 PC_PROMPT_RE = re.compile(r"^[A-Za-z]:\\[^>]*>$")
-DEVICE_PORT_BASE = 2330  # topology index 1 -> port 2331, and so on
+DEVICE_PORT_BASE = 2331  # topology index 0 -> port 2331, and so on
+DEVICE_PORT_COUNT = 20  # direct ports cover topology indexes 0-19
+
+
+def device_port(index):
+    """Direct PuTTY port for a topology index, or None past the cap."""
+    if 0 <= index < DEVICE_PORT_COUNT:
+        return DEVICE_PORT_BASE + index
+    return None
+
+
+_SECRET_PATTERNS = [
+    # enable password/secret, line password, username x password/secret,
+    # with optional IOS encryption type digit before the value.
+    re.compile(r"(?i)\b(password|secret)(\s+(?:0|5|7|8|9)\s+|\s+)(\S+)"),
+    re.compile(r"(?i)\b(key-string|pre-shared-key|wpa-psk|psk|community)"
+               r"(\s+(?:0|6|7)\s+|\s+)(\S+)"),
+    re.compile(r"(?i)\b(key)(\s+\d+\s+)(\S+)"),
+]
+
+
+def redact_secrets(text):
+    """Hide secret values before text reaches history or transcript.
+
+    Covers the common IOS shapes: password, secret, key-string,
+    pre-shared-key, wpa-psk, snmp community, and key <id> <value>.
+    The command itself stays readable, only the value is replaced.
+    """
+    for pattern in _SECRET_PATTERNS:
+        text = pattern.sub(lambda m: m.group(1) + m.group(2)
+                           + "<redacted>", text)
+    return text
 
 
 def is_pc_prompt(prompt):
@@ -491,7 +522,8 @@ class LineEditor:
                     self._swallow_lf = True
                 command = self.line
                 if command.strip() and self.record_history \
-                        and not self.secret:
+                        and not self.secret \
+                        and redact_secrets(command) == command:
                     self.history.append(command)
                 self.secret = False
                 self.line = ""
@@ -922,9 +954,10 @@ def format_menu(devices, registry=None, owner=None):
         model = f" ({device['model']})" if device["model"] else ""
         status = registry.status(device["name"], owner) \
             if registry is not None else "free"
-        port = DEVICE_PORT_BASE + device["index"]
+        port = device_port(device["index"])
+        where = f"port {port}" if port is not None else "menu only"
         lines.append(f"  {number}. {device['name']}{model} "
-                     f"[{status}] port {port}")
+                     f"[{status}] {where}")
     lines.append("Select device (number, Enter; r refresh): ")
     return "\r\n".join(lines)
 
@@ -986,9 +1019,10 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
     def transcript(text):
         """Append cleaned output or a command to the device log.
 
-        One file per device per day under logs/, timestamped.
-        Passwords never reach here: secret input is not logged and
-        the password prompt output carries no typed characters.
+        One file per device per day under logs/, relative to the
+        working folder, timestamped. Password prompt input never
+        reaches here, and secret values in commands or device
+        output are redacted before writing.
         """
         if not log_dir or not selected_name or not text:
             return
@@ -999,6 +1033,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                 log_dir, f"{safe}-{time.strftime('%Y%m%d')}.log")
             stamp = time.strftime("%Y-%m-%d %H:%M:%S")
             with open(path, "a", encoding=ENC) as fh:
+                text = redact_secrets(text)
                 for line_text in text.replace("\r\n", "\n").split("\n"):
                     if line_text.strip():
                         fh.write(f"[{stamp}] {line_text.rstrip()}\n")
@@ -1258,14 +1293,27 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                       + editor.prompt)
             return
         names = ", ".join(d["name"] for d in targets) or "none free"
-        broadcast_pending = command_text
+        # Freeze the target list at confirmation time. Devices added
+        # or freed while the user reads the prompt must not join a
+        # broadcast they never saw in the list.
+        broadcast_pending = (command_text, list(targets))
         safe_send(f"[ChaserTTY] Broadcast '{command_text}' to "
                   f"{names}? Type yes to send, anything else "
                   "cancels.\r\n")
 
-    def do_broadcast(command_text):
+    def do_broadcast(command_text, targets):
         sent, skipped = [], []
-        for device in broadcast_targets():
+        try:
+            current = {(d["index"], d["name"]): d
+                       for d in list_devices(pt)}
+        except Exception:  # noqa: BLE001
+            current = {}
+        for stored in targets:
+            device = current.get((stored["index"], stored["name"]))
+            if device is None or is_pc_device(device) or re.search(
+                    r"(?i)password\s*:\s*$", device.get("prompt", "")):
+                skipped.append(stored["name"])
+                continue
             if not registry.acquire(device["name"], session_id):
                 skipped.append(device["name"])
                 continue
@@ -1289,17 +1337,24 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                 safe_send(value)
             elif kind == "command":
                 if broadcast_pending is not None:
-                    command_text, broadcast_pending = broadcast_pending, None
+                    (command_text, targets), broadcast_pending = \
+                        broadcast_pending, None
                     if value.strip().lower() == "yes":
-                        do_broadcast(command_text)
+                        do_broadcast(command_text, targets)
                     else:
                         safe_send("[ChaserTTY] Broadcast cancelled.\r\n"
                                   + editor.prompt)
                     return
-                if value.strip().startswith("!send "):
+                bridge_command = (
+                    not selected_pc
+                    and not out_filter.waiting_input
+                    and not out_filter.waiting_password
+                    and not out_filter.waiting_return)
+                if bridge_command and value.strip().startswith("!send "):
                     start_send_file(value.strip()[6:].strip())
                     return
-                if value.strip().startswith("!broadcast "):
+                if bridge_command and \
+                        value.strip().startswith("!broadcast "):
                     ask_broadcast(value.strip()[11:].strip())
                     return
                 if menu_mode and selected_pc \
@@ -1680,7 +1735,12 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                 and not out_filter.waiting_input \
                 and not out_filter.waiting_return \
                 and not out_filter.pager_active:
-            pending.append(config_lines.popleft())
+            config_line = config_lines.popleft()
+            # Sent config lines are recorded explicitly, secret
+            # values redacted by transcript(), so the log shows
+            # what was sent without holding the secrets.
+            transcript(editor.prompt + config_line)
+            pending.append(config_line)
             if not config_lines:
                 safe_send("[ChaserTTY] Config file sent.\r\n")
         while pending and pt is not None and line is not None \
@@ -1853,7 +1913,8 @@ def main(argv=None):
                              "index directly (fallback if listing fails)")
     parser.add_argument("--port", type=int, default=2323)
     parser.add_argument("--device-ports", type=int, default=20,
-                        help="also listen on 2331..2330+N, one port "
+                        help="also listen on 2331..2330+N (indexes "
+                             "0..N-1), one port "
                              "per topology index, 0 disables")
     parser.add_argument("--version", action="version",
                         version=f"ChaserTTY {__version__}")
@@ -1915,10 +1976,10 @@ def main(argv=None):
                 kwargs={"auto_index": auto_index},
                 daemon=True).start()
 
-    # One port per topology index: index 1 is 2331, index 7 is 2337.
+    # One port per topology index: index 0 is 2331, index 7 is 2338.
     # Save a PuTTY session per device with its port and name. The
     # menu on the main port shows each device port and free/in use.
-    for index in range(1, args.device_ports + 1):
+    for index in range(min(args.device_ports, DEVICE_PORT_COUNT)):
         port = DEVICE_PORT_BASE + index
         if port == args.port:
             continue
@@ -1935,8 +1996,8 @@ def main(argv=None):
         threading.Thread(target=serve, args=(listener, index),
                          daemon=True).start()
     if args.device_ports:
-        print(f"[ChaserTTY] device ports {DEVICE_PORT_BASE + 1}-"
-              f"{DEVICE_PORT_BASE + args.device_ports}, one per "
+        print(f"[ChaserTTY] device ports {DEVICE_PORT_BASE}-"
+              f"{DEVICE_PORT_BASE + min(args.device_ports, DEVICE_PORT_COUNT) - 1}, one per "
               "topology index, shown in the menu.", flush=True)
     try:
         serve(server)

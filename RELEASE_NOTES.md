@@ -8,23 +8,27 @@ you type, like a real console.
 
 - Multi session: one PuTTY window per device, all at the same time.
   Menu on port 2323, plus one device port per topology index
-  (2331, 2332, ...), shown in the menu. Save a PuTTY session per
+  (2331 + topology index, indexes 0-19), shown in the menu. Save a PuTTY session per
   device with its name and port.
 - Device lock and status: the menu shows free or in use. A second
   window cannot take over a device that is in use. Ctrl+],
   reconnect, and queued commands work per window.
 - PC and laptop command prompts: black background, light grey text,
-  `C:\>` prompt, simulated `ipconfig`, `ping`, and `tracert`. Never
+  `C:\>` prompt, simulated PC commands (`ipconfig` and `ping`
+  proven live). Never
   your Windows CMD. Colors reset at the menu, `exit` leaves the PC.
-- Transcript logs in `logs/`, one file per device per day,
-  timestamped. Passwords never echo, never enter history, and never
-  reach the log. Sent config lines do appear, treat logs as
-  sensitive.
+- Transcript logs in `logs/` relative to the working folder, one
+  file per device per day, timestamped. Password prompt input
+  never echoes, never enters history, and never reaches the log.
+  Secret values in sent lines are redacted; treat logs as
+  sensitive anyway.
 - `!send <config file>` sends a file line by line, waiting for the
-  prompt, and stops at the first device error. Ctrl+C stops it.
-- `!broadcast <command>` asks first with the target list, type
-  `yes` to send. Free routers and switches only, never PCs, never a
-  device at a `Password:` prompt. Sent and skipped are reported.
+  prompt, and stops on an IOS error pattern (`% Invalid`,
+  `% Incomplete`, `% Ambiguous`, `%Error`). Ctrl+C stops it.
+- `!broadcast <command>` always asks first with the target list,
+  type `yes` to send to exactly that list. Free routers and
+  switches only, never PCs, never a device at a `Password:`
+  prompt. Sent and skipped are reported.
 
 Everything from v0.2.1 stays: dynamic menu, exit twice, automatic
 reconnect, clean --More-- pager, arrow history, Tab and ? from

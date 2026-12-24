@@ -328,7 +328,8 @@ class FakeIOS:
             dev["translating"] = True
             self._output(conn, f"{command}\nTranslating \"foobar\"..."
                                f"domain server (255.255.255.255)")
-        elif cmd == "enable":
+        elif cmd == "enable" or cmd.startswith("enable secret") \
+                or cmd.startswith("enable password"):
             dev["mode"] = "priv"
             self._output(conn, f"{command}\n{self.prompt_of(dev)}")
         elif cmd == "disable":
