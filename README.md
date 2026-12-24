@@ -56,18 +56,29 @@ Start the bridge:
 start_chasertty.bat
 ```
 
-or directly:
-
-```bat
-python src\chasertty_bridge.py --device-index 1 --port 2323
-```
+Set PuTTY local echo to Force off and local line editing to Force off
+(Terminal settings) before you connect. The bridge echoes what you type
+and does the line editing, like a real console. Local echo races the
+bridge corrections and the screen ends up showing a different line
+than the one edited.
 
 Then open PuTTY, set connection type to Raw, host `127.0.0.1`, port `2323`,
-and click Open. You should see the device prompt, for example `Router#`.
-Set PuTTY local echo to Force off and local line editing to Force off
-(Terminal settings). The bridge echoes what you type and does the line
-editing, like a real console. Local echo races the bridge corrections
-and the screen ends up showing a different line than the one edited.
+and click Open. The bridge lists the devices in your topology that have
+a CLI, with name and model. Type the number and press Enter:
+
+```text
+Devices with a CLI:
+  1. Router0 (2911)
+  2. Switch0 (2960)
+Select device (number, Enter):
+```
+
+Press Ctrl+] inside a session to return to the device menu and pick
+another device, without restarting the bridge or closing PuTTY.
+Exiting twice does the same: the first `exit` from `Router#` logs the
+console out like a real console, Press RETURN lands back at `Router>`,
+and `exit` from there returns to the device menu. Command history is
+kept per device.
 
 Order does not matter. If Packet Tracer is not open yet, PuTTY shows a
 waiting message and connects on its own once Packet Tracer and your
@@ -75,8 +86,12 @@ topology are open. If Packet Tracer closes mid-session, the PuTTY session
 stays open, commands you type are queued, and the bridge reconnects when
 Packet Tracer is back.
 
-`--device-index` selects the device by its index in the topology. In the test
-lab, index 0 was a power distribution device and index 1 was Router0.
+Devices without an IOS CLI are not listed, for example a power
+distribution device. PC command prompts are not supported yet and are
+skipped too. If listing ever fails on your Packet Tracer version,
+`--device-index 1` skips the menu and opens that topology index
+directly. The same fallback works with `"device_index": 1` in
+`config.local.json`.
 
 The CLI behaves like a real console:
 
@@ -86,22 +101,27 @@ The CLI behaves like a real console:
 - Left, right, Home, End, Backspace and Delete edit the line.
   Ctrl+A, Ctrl+E, Ctrl+U, Ctrl+K and Ctrl+W work as in IOS.
 - Ctrl+C interrupts, Ctrl+Z leaves configuration mode.
+  Ctrl+Shift+6 then x aborts a domain lookup, as in IOS.
 - The `--More--` pager takes Space for the next page, Enter for one more
-  line, and q to quit. The marker is erased when the next page prints.
+  line, and q or Ctrl+C to quit. The marker is erased when the next
+  page prints. Keys typed while output is running are ignored, except
+  Ctrl+C and Ctrl+Shift+6.
 
 ## Limitations
 
 This is an MVP. Known limits:
 
-- One device at a time, chosen by index. There is no device picker yet.
+- One device at a time per PuTTY session. Ctrl+] or exit twice
+  switches device.
 - Commands are sent line by line when you press Enter. Tab completion and
   `?` help ask Packet Tracer and take a fraction of a second.
 - There is no installer yet. Setup is one script plus one ExApp registration
   in Packet Tracer.
 - The bridge listens on `127.0.0.1` only, but any local program can connect
   without a password. Use it on your own machine.
-- Tested on Packet Tracer 9.0.1 on Windows with a router. Switches, PC command
-  prompts, and other Packet Tracer versions are not verified yet.
+- Tested on Packet Tracer 9.0.1 on Windows with routers and a switch.
+  PC command prompts and other Packet Tracer versions are not verified
+  yet.
 
 ## Development
 

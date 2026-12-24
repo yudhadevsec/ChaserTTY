@@ -1,91 +1,81 @@
-# ChaserTTY v0.1.3
+# ChaserTTY v0.2.0
 
-Stability and console behavior release. No device picker yet, that is
-v0.2.0 work. This release makes the CLI feel like a real console and
-fixes reconnect and pager handling.
+Device picker release. PuTTY no longer opens Router0 only.
 
-## Fixed
+Set PuTTY local echo to Force off and local line editing to Force off
+before you connect. The bridge echoes what you type, like a real console.
 
-- Automatic reconnect. If Packet Tracer closes mid-session, the PuTTY
-  session stays open, the bridge says it is waiting, and it reconnects on
-  its own when Packet Tracer is back. Commands typed while disconnected
-  are queued and sent after reconnect, in order. A command that was being
-  sent when the connection dropped is not resent.
-- Connecting PuTTY before Packet Tracer is open no longer hangs. PuTTY
-  shows a waiting message and connects once Packet Tracer and the topology
-  are open.
-- A wrong APP_KEY is reported in PuTTY and stays on screen until Enter
-  is pressed, instead of retrying forever or closing before the message
-  can be read. Every session end is logged in the bridge window with
-  its reason.
-- The --More-- pager leaves no marker behind. The real marker chunk is
-  " --More-- " and the next chunk after Space is a lone newline, which
-  the old cleanup missed. The marker line is now erased when the next
-  page prints. Space pages, Enter shows one more line, q quits.
-- Arrow up and down recall earlier commands. Ctrl+P and Ctrl+N do the
-  same. The line being typed is kept when you browse history and come
-  back down.
-- Tab completes the command. The bridge asks Packet Tracer itself, so
-  completion matches the device and the current mode. Ambiguous or
-  invalid text stays as typed and the terminal bell rings.
-- ? shows IOS help for the typed text, then restores the line.
-- Left, right, Home, End, Backspace and Delete edit the line in place.
-  Ctrl+A, Ctrl+E, Ctrl+U, Ctrl+K and Ctrl+W work as in IOS.
-- Ctrl+C interrupts and Ctrl+Z leaves configuration mode. A syslog line
-  after the prompt, for example after Ctrl+Z, redraws the prompt.
-- Exit logs the console out like IOS. At Press RETURN to get started,
-  Enter wakes the console back to the user prompt, and a command typed
-  at the logout screen runs once the prompt is back.
-- Clear error messages when the config file is unreadable or the port is
-  already in use, instead of a traceback. The bridge also answers
-  --version, and the setup script writes the matching version.
+## New
 
-Set PuTTY local echo to Force off and local line editing to Force off.
-The bridge echoes what you type, like a real console.
+- Device menu on connect. The bridge lists the devices in your
+  topology that have a CLI, with name and model, read from Packet
+  Tracer over IPC. Type the number and press Enter.
+- Ctrl+] inside a session returns to the device menu. Pick another
+  device without restarting the bridge or closing PuTTY. Command
+  history is kept per device. Exiting twice does the same: the first
+  `exit` from `Router#` logs the console out like a real console,
+  Press RETURN lands back at `Router>`, and `exit` from there returns
+  to the device menu.
+- Devices without an IOS CLI are not listed, for example a power
+  distribution device. PC command prompts are skipped for now.
+- Fallback if listing fails: `--device-index 1` skips the menu, or set
+  `"device_index": 1` in `config.local.json`.
+
+Everything from v0.1.3 stays: automatic reconnect with queued
+commands, clean --More-- pager, arrow-key history, Tab completion and
+? help from Packet Tracer itself, line editing, exit logout with Press
+RETURN, and fatal errors that stay on screen until Enter.
+
+Fixes from real switch testing: at --More-- on a 2960 switch, Enter
+repeatedly never advanced and only Ctrl+C worked. Raw chunks were
+captured live on that switch: output lines arrive one chunk each,
+the marker is its own chunk " --More-- ", and Enter answers one
+line chunk then the marker chunk again. A repeated marker chunk
+while the marker was already on screen cleared the bridge pager
+state, so the next Enter was swallowed. The pager state now holds
+until a prompt returns, CRLF counts as one Enter, junk typed while
+paging is ignored, Ctrl+C quits the pager clean, and Ctrl+Shift+6
+then x aborts a domain lookup.
 
 ## Tested
 
-- 61 tests pass without Packet Tracer. Thirteen of them drive the bridge
-  through a headless PuTTY harness: a fake IOS plus a terminal emulator
-  with scrollback, asserting on the final screen for paging with no
-  --More-- left, enable, exit logout with Press RETURN, configure terminal and
-  Ctrl+Z, arrow history, Tab completion, ? help, backspace and
-  mid-line insert, Ctrl+C, and disconnect with queued commands.
-- The pager marker can be split over output chunks at any point,
-  including " --" plus "More-- ". The partial marker is held until the
-  next chunk decides it, so Space always pages.
-- The bridge echoes typed characters itself. PuTTY local echo raced
-  the bridge corrections, so mid-line edits showed the wrong line.
-- Live on Windows with Cisco Packet Tracer 9.0.1 and Router0, on a test
-  port so the running session was not disturbed: Tab completed "sh" to
-  "show ", arrow up recalled "show clock" and Enter ran it again, ?
-  showed help and restored the line, Backspace and mid-line insert
-  edited correctly, enable, configure terminal, Ctrl+Z and disable
-  tracked the prompt, and show version paged in two Space presses with
-  no --More-- left on screen and a clean prompt at the end.
-- Closing and reopening the real Packet Tracer mid-session was tested
-  by the user: the PuTTY session stayed open and reconnected on its own.
-- The release zip contains setup.bat and start_chasertty.bat, no config
-  and no secret. Setup writes the uppercase KEY tag and version 0.1.3,
-  covered by unit tests.
+- 76 tests pass without Packet Tracer. The headless PuTTY harness runs
+  a fake topology with a power device, Router0, and Switch0: the menu
+  lists only CLI devices, an invalid choice shows the menu again,
+  Switch0 paging leaves no --More-- behind, Tab, ? help, and arrow
+  history work on the switch, Ctrl+] switches devices with history
+  kept per device, exit twice returns to the menu, junk typed at
+  --More-- does not leak, a repeated marker chunk keeps the pager,
+  CRLF advances exactly one line, Ctrl+C quits paging clean, and
+  Ctrl+Shift+6 then x aborts a domain lookup. All v0.1.3 scenarios
+  still pass.
+- Device listing was probed live on Packet Tracer 9.0.1: device count,
+  name, and model read over IPC, Router0 prompt answered, the power
+  distribution device has no command line and is skipped. The device
+  menu was tested by the user on three devices.
+- The pager fix was tested live on a 2960-24TT switch through a test
+  bridge port: show interfaces, Enter one line at a time, Space for
+  the next page, q back to a clean prompt.
 
 ## Not tested yet
 
-- The bridge-echo build in a real PuTTY window. The headless harness
-  covers the screen, a GUI check with local echo Force off is still
-  owed before publishing.
-- Switches, PC command prompts, and other Packet Tracer versions.
-- Multiple simultaneous PuTTY sessions on one device.
+- The pager fix in a real PuTTY window on the switch. Live testing so
+  far used a socket client on a test port, plus the harness.
+- PC command prompts. They need a different path and are planned for
+  a later release.
+- Other Packet Tracer versions, and multiple simultaneous PuTTY
+  sessions on one device.
 
 ## Quick start
 
-1. Double-click setup.bat, or run python tools/setup.py.
-2. Register extensions/chasertty.pta under Extensions, IPC, Configure Apps.
-   If you registered an older ExApp before, remove it first, then add the
-   new one. Do not run setup again after registering, each setup run makes
-   a new key.
+1. Double-click setup.bat, or run python tools/setup.py. Upgrading from
+   v0.1.3 in the same folder: unzip over it, do not run setup again,
+   your config and registered ExApp stay valid.
+2. Register extensions/chasertty.pta under Extensions, IPC, Configure
+   Apps if this is a fresh folder. Remove an older ExApp first.
 3. Open your topology in Packet Tracer.
 4. Run start_chasertty.bat.
-5. Open PuTTY with connection type Raw, host 127.0.0.1, port 2323.
+5. Open PuTTY, Raw, host 127.0.0.1, port 2323, local echo Force off,
+   local line editing Force off. Pick a device by number.
 
 See README.md for full steps.

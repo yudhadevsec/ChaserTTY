@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 
-__version__ = "0.1.3"
+__version__ = "0.2.0"
 
 PT_HOST, PT_PORT = "127.0.0.1", 39000
 ENC = "utf-8"
@@ -89,7 +89,9 @@ class OutputFilter:
         self._last_prompt = "" # last prompt emitted at the end of output
         self._awaiting = False # a command was sent since the last prompt
         self._pager_pending = ""  # partial --More-- marker split over chunks
-        self._more_shown = False  # pager marker is on screen, waiting
+        self._more_shown = False  # pager marker is on screen, needs wipe
+        self._pager_waiting = False  # device pager owns the keyboard
+        self._pager_seen = False  # marker seen since the last prompt
         self.prompt = ""       # current device prompt, e.g. Router#
         self.waiting_input = False  # device asked a question, e.g. Password:
         self.waiting_return = False  # logged out, Press RETURN to start
@@ -126,7 +128,35 @@ class OutputFilter:
 
     @property
     def pager_active(self):
+        return self._pager_waiting
+
+    @property
+    def more_shown(self):
+        # The marker is on screen and no page content or prompt has
+        # replaced it yet, so the device pager is still waiting for
+        # a key even if a stray chunk cleared _pager_waiting.
         return self._more_shown
+
+    @property
+    def pager_seen(self):
+        # A marker arrived since the last prompt. The device is in
+        # its pager until a prompt comes back, even if a repeated
+        # marker or stray chunk cleared the flags above. Without
+        # this, Enter fell into the busy branch, was ignored, and
+        # the pager never advanced while Ctrl+C still worked.
+        return self._pager_seen
+
+    def pager_key_sent(self):
+        """A pager key (Space, Enter, q, Ctrl+C) went to the device.
+
+        The keyboard is no longer the pager's until the next marker
+        chunk arrives. Without this, keys typed while the next page
+        streams in are forwarded into the device line, and keys typed
+        after Ctrl+C quit the pager leak the same way. The marker
+        itself stays marked shown so its line is still wiped when the
+        next content arrives.
+        """
+        self._pager_waiting = False
 
     @property
     def busy(self):
@@ -166,20 +196,62 @@ class OutputFilter:
             return ""
         # Erase sequence some consoles send after the marker: backspaces
         # and spaces that wipe it, then a carriage return.
+        had_erase = "--More--" in text and "\x08" in text
         text = re.sub(r"(^|[\r\n]) ?--More--(?:\x08+[ ]*)+\r?", r"\1", text)
         text = re.sub(r"(^|[\r\n]) ?--More--[ \t]+(?=\S)", r"\1", text)
         text = re.sub(r"(^|[\r\n]) ?--More--[ \t]*\r?\n(?=\S)", r"\1", text)
         text = re.sub(r"(^|[\r\n]) ?--More--(?=\S)", r"\1", text)
         text = self._dedupe_prompt(text)
+        if text.strip() == "--More--":
+            # Marker chunk on its own, the shape captured live on a
+            # 2960 switch: " --More-- ". If it arrives again while
+            # the marker is already on screen, the device pager is
+            # still waiting. Wiping and reprinting it used to clear
+            # the pager flags, because the wipe prefix broke the
+            # trailing-marker match below, so the next Enter was
+            # swallowed by the busy branch and never advanced.
+            already_shown = self._more_shown
+            self._more_shown = True
+            self._pager_waiting = True
+            self._pager_seen = True
+            return "" if already_shown else " --More-- "
         if self._more_shown:
             if not text.strip():
+                if had_erase:
+                    # The device erased its own marker and nothing
+                    # else arrived. Wipe the marker line we showed.
+                    self._more_shown = False
+                    self._pager_waiting = False
+                    return "\r\x1b[K"
                 # Lone newline after Space. Swallow it and keep the
                 # marker shown until the page content arrives.
                 return ""
             # Wipe the marker line, then print the next page on it.
             text = "\r\x1b[K" + text.lstrip("\r\n")
             self._more_shown = False
-        self._more_shown = bool(re.search(r"(?:^|[\r\n]) ?--More-- ?$", text))
+            self._pager_waiting = False
+        # Trailing marker: the device pager is waiting for a key.
+        # Chunk shape differs per device. The router sends
+        # " --More-- ", a switch can send " --More--\r\n", extra
+        # trailing spaces, or blank lines after the marker. Any
+        # whitespace after a line-start marker at the end of the
+        # chunk counts, and the marker is normalized to end the
+        # line so the wipe above erases it instead of a blank line
+        # below it. Missing this left the pager inactive in the
+        # bridge while the device waited, so Space, Enter, and
+        # Ctrl+C were typed into the line editor, queued output
+        # leaked back as invalid commands, or Enter was swallowed
+        # by the busy branch and the pager never advanced.
+        match = re.search(r"(?:^|[\r\n]) ?--More--[ \t\r\n]*$", text)
+        if match:
+            start = text.rfind("--More--", match.start())
+            lead = " " if start > 0 and text[start - 1] == " " else ""
+            text = text[:start - len(lead)] + lead + "--More-- "
+            self._more_shown = True
+            self._pager_waiting = True
+            self._pager_seen = True
+        else:
+            self._pager_waiting = False
         tail = text.rstrip("\r\n").rsplit("\n", 1)[-1]
         self.waiting_input = bool(re.search(
             r"(?i)(password|username|confirm|\[yes/no\]|\[confirm\])"
@@ -211,6 +283,7 @@ class OutputFilter:
             self._last_prompt = match.group(1)
             self.prompt = match.group(1)
             self._awaiting = False
+            self._pager_seen = False
             self.waiting_return = False
             if not text.endswith("\n"):
                 text += "\n"
@@ -222,6 +295,7 @@ class OutputFilter:
             self._last_prompt = stripped
             self.prompt = stripped
             self._awaiting = False
+            self._pager_seen = False
             self.waiting_return = False
             return text
         if not stripped:
@@ -231,6 +305,7 @@ class OutputFilter:
             self._last_prompt = tail
             self.prompt = tail
             self._awaiting = False
+            self._pager_seen = False
             self.waiting_return = False
         return text
 
@@ -249,7 +324,7 @@ class LineEditor:
 
     feed() returns ordered items: ("send", text) to write to PuTTY,
     ("command", text) on Enter, ("tab", ""), ("help", ""),
-    ("ctrl_c", "") and ("ctrl_z", "").
+    ("ctrl_c", ""), ("ctrl_z", "") and ("ctrl_shift_6", "").
     """
 
     def __init__(self):
@@ -341,6 +416,8 @@ class LineEditor:
                 self.pos = 0
                 self._hist_index = None
                 items.append(("ctrl_z", ""))
+            elif byte == 0x1E:  # Ctrl+Shift+6, IOS escape character
+                items.append(("ctrl_shift_6", ""))
             elif byte == 0x09:  # Tab
                 items.append(("tab", ""))
             elif byte in (0x08, 0x7F):  # Backspace
@@ -651,10 +728,48 @@ def device_line(index):
     return [("network", []), ("getDeviceAt", [(4, index)]), ("getCommandLine", [])]
 
 
+def list_devices(pt):
+    """Devices with an IOS CLI, as dicts with index, name, model, prompt.
+
+    Proven on Packet Tracer 9.0.1: network.getDeviceCount, then per
+    index getName, getModel, and getCommandLine().getPrompt(). A power
+    distribution device has no command line and the prompt call errors,
+    so it is skipped. A PC prompt such as C:\\> is not IOS, PC command
+    prompts are out of scope for now and are skipped too. An empty
+    prompt is kept: a logged-out console at Press RETURN has none.
+    """
+    count = int(pt.call([("network", []), ("getDeviceCount", [])])[-1])
+    devices = []
+    for index in range(count):
+        base = [("network", []), ("getDeviceAt", [(4, index)])]
+        try:
+            name = pt.call(base + [("getName", [])])[-1]
+            prompt = pt.call(base + [("getCommandLine", []),
+                                     ("getPrompt", [])])[-1]
+        except Exception:  # noqa: BLE001 - no CLI on this device
+            continue
+        if prompt and not PROMPT_RE.match(prompt.strip()):
+            continue
+        try:
+            model = pt.call(base + [("getModel", [])])[-1]
+        except Exception:  # noqa: BLE001
+            model = ""
+        devices.append({"index": index, "name": name, "model": model,
+                        "prompt": prompt})
+    return devices
+
+
+def format_menu(devices):
+    lines = ["Devices with a CLI:"]
+    for number, device in enumerate(devices, 1):
+        model = f" ({device['model']})" if device["model"] else ""
+        lines.append(f"  {number}. {device['name']}{model}")
+    lines.append("Select device (number, Enter): ")
+    return "\r\n".join(lines)
+
+
 def _open_device(pt, device_index):
-    """Authenticate, subscribe to output, return (name, prompt, line)."""
-    pt.connect()
-    pt.start_reader()
+    """Subscribe to output, return (name, prompt, line). Already connected."""
     line = device_line(device_index)
     name = pt.call([("network", []), ("getDeviceAt", [(4, device_index)]),
                     ("getName", [])])[-1]
@@ -666,7 +781,8 @@ def _open_device(pt, device_index):
     return name, prompt, line
 
 
-def handle_client(client, device_index, app_id, app_key,
+def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
+                  app_key="",
                   pt_host=PT_HOST, pt_port=PT_PORT,
                   reconnect_delay=1.0, max_delay=5.0,
                   error_hold=120.0):
@@ -754,6 +870,17 @@ def handle_client(client, device_index, app_id, app_key,
 
     pt = None
     line = None
+    # device_index None is menu mode: list devices, let the user pick,
+    # Ctrl+] returns to the menu mid-session. A fixed index keeps the
+    # old direct behavior, reconnecting to that device.
+    menu_mode = device_index is None
+    selected = device_index
+    selected_name = ""
+    menu_devices = []
+    menu_input = ""
+    menu_buffer = bytearray()  # typed while the menu reconnects
+    histories = {}
+    escape_pending = False  # Ctrl+Shift+6 sent, next byte is escape char
     out_filter = OutputFilter()
     delay = reconnect_delay
     ever_connected = False
@@ -762,6 +889,8 @@ def handle_client(client, device_index, app_id, app_key,
     retry_at = 0.0
 
     def forward(text):
+        if line is None:
+            return  # menu is showing, device output is not ours
         if capture["active"]:
             capture["buf"] += text
             capture["last"] = time.monotonic()
@@ -867,10 +996,24 @@ def handle_client(client, device_index, app_id, app_key,
         safe_send(editor.redraw())
 
     def process_items(items):
+        nonlocal escape_pending
         for kind, value in items:
             if kind == "send":
                 safe_send(value)
             elif kind == "command":
+                if menu_mode and value.strip().lower() in ("exit", "logout") \
+                        and editor.prompt.endswith(">") \
+                        and not out_filter.busy \
+                        and not out_filter.waiting_input \
+                        and not out_filter.waiting_return:
+                    # Exit from user EXEC returns to the device menu
+                    # instead of logging the console out again. From
+                    # privileged EXEC the first exit still logs out
+                    # like a real console, Press RETURN lands back at
+                    # Router>, and the second exit reaches this menu.
+                    # Ctrl+] does the same from any mode.
+                    back_to_menu()
+                    return
                 pending.append(value)
             elif kind == "tab":
                 do_tab()
@@ -885,19 +1028,185 @@ def handle_client(client, device_index, app_id, app_key,
                 if pt is not None and not out_filter.busy:
                     out_filter.expect_echo("")
                     enter_char(26)
+            elif kind == "ctrl_shift_6":
+                # IOS escape character, e.g. Ctrl+Shift+6 then x
+                # aborts a domain lookup. Forward it and the next
+                # byte straight to the device.
+                if pt is not None:
+                    enter_char(0x1E)
+                    escape_pending = True
+
+    def show_menu():
+        safe_send(format_menu(menu_devices))
+
+    def open_selected(index, verb="connected to"):
+        """Open device index on the current PT connection. True on success."""
+        nonlocal line, selected, selected_name, escape_pending
+        escape_pending = False
+        try:
+            name, prompt, new_line = _open_device(pt, index)
+        except Exception as exc:  # noqa: BLE001
+            safe_send(f"\r\n[ChaserTTY] Could not open device: {exc}\r\n")
+            return False
+        if selected_name:
+            histories[selected_name] = editor.history
+        selected, selected_name, line = index, name, new_line
+        editor.history = histories.get(name, [])
+        editor.line = ""
+        editor.pos = 0
+        out_filter.prompt = prompt
+        out_filter._last_prompt = prompt
+        editor.prompt = prompt
+        safe_send(f"ChaserTTY {__version__} {verb} {name} "
+                  "(Packet Tracer IPC)\r\n")
+        if menu_mode:
+            safe_send("Ctrl+] or exit twice returns to the device "
+                      "menu.\r\n")
+        if prompt:
+            safe_send(prompt)
+        log(f"{verb} {name}")
+        return True
+
+    def back_to_menu():
+        nonlocal pt, line, selected, selected_name, menu_input
+        nonlocal escape_pending
+        escape_pending = False
+        if selected_name:
+            histories[selected_name] = editor.history
+        pending.clear()
+        editor.line = ""
+        editor.pos = 0
+        menu_input = ""
+        selected = None
+        selected_name = ""
+        line = None
+        if pt is not None:
+            pt.close()  # drops the output subscription with it
+            pt = None
+        safe_send("\r\n")
+
+    def process_menu_input(data):
+        nonlocal menu_input, menu_devices
+        data = re.sub(rb"\x1b\[[0-9;]*[A-Za-z~]|\x1bO[A-Za-z]", b"", data)
+        for byte in data:
+            if byte in (13, 10):
+                safe_send("\r\n")
+                choice = menu_input.strip()
+                menu_input = ""
+                if choice.isdigit() and \
+                        1 <= int(choice) <= len(menu_devices):
+                    device = menu_devices[int(choice) - 1]
+                    if open_selected(device["index"]):
+                        return
+                    try:
+                        menu_devices = list_devices(pt)
+                    except Exception:  # noqa: BLE001
+                        menu_devices = []
+                elif choice:
+                    safe_send("[ChaserTTY] Type a number from the "
+                              "list.\r\n")
+                show_menu()
+                return
+            if byte in (8, 127):
+                if menu_input:
+                    menu_input = menu_input[:-1]
+                    safe_send("\x08 \x08")
+            elif 32 <= byte <= 126:
+                menu_input += chr(byte)
+                safe_send(chr(byte))
 
     def process_input(data):
-        if pt is not None and out_filter.pager_active:
-            # The pager owns the keyboard: Space pages, Enter shows one
-            # more line, q quits, Ctrl+C interrupts. Rest is ignored,
-            # like a real IOS pager.
+        nonlocal escape_pending
+        if line is None:
+            if pt is not None:
+                process_menu_input(data)
+            else:
+                menu_buffer.extend(data)
+            return
+        if escape_pending:
+            # Byte after Ctrl+Shift+6, usually x. It belongs to the
+            # device, not the line editor.
+            enter_char(data[0])
+            escape_pending = False
+            if len(data) > 1:
+                process_input(data[1:])
+            return
+        if menu_mode and b"\x1d" in data and not out_filter.pager_active:
+            back_to_menu()
+            return
+        if pt is not None and (out_filter.pager_active
+                               or out_filter.more_shown
+                               or out_filter.pager_seen):
+            # The pager owns the keyboard while its marker is on
+            # screen: Space pages, Enter shows one more line, q
+            # quits, Ctrl+C interrupts. Rest is ignored, like a
+            # real IOS pager. Ignored input must not reach the line
+            # editor: queued there, it ran as commands once the
+            # prompt returned and output leaked back as invalid
+            # input. more_shown and pager_seen matter when a stray
+            # or repeated marker chunk cleared pager_active but the
+            # device still waits at --More--: without them Enter
+            # fell into the busy branch below, was ignored, and
+            # the pager never advanced while Ctrl+C still worked.
+            # Keypad Enter can arrive as ESC O M; it is still Enter.
+            data = data.replace(b"\x1bOM", b"\r")
+            previous = None
             for byte in data:
-                if byte in (32, 13, 113, 3):
-                    out_filter.expect_echo("")
+                if escape_pending:
                     enter_char(byte)
-                elif byte == 10:
+                    escape_pending = False
+                elif byte == 0x1E:  # Ctrl+Shift+6
+                    enter_char(byte)
+                    escape_pending = True
+                elif byte in (32, 13, 113, 3):
+                    out_filter.expect_echo("")
+                    if byte == 3:
+                        pending.clear()
+                        # Print ^C before the device answers, or its
+                        # prompt can land first and ^C trails after it.
+                        safe_send("^C")
+                    enter_char(byte)
+                    out_filter.pager_key_sent()
+                elif byte == 10 and previous != 13:
+                    # LF alone is Enter. CRLF is one Enter, not two:
+                    # the CR above already advanced one line, and a
+                    # raw LF sent to the device quits its pager.
                     out_filter.expect_echo("")
                     enter_char(13)
+                    out_filter.pager_key_sent()
+                previous = byte
+            return
+        if pt is not None and out_filter.busy \
+                and not out_filter.waiting_input \
+                and not out_filter.waiting_return:
+            # A command is running and no prompt is back yet: output
+            # streaming, a pager page on its way, or a domain lookup
+            # translating. Only interrupt keys reach the device.
+            # Everything else is ignored instead of being edited and
+            # queued, which is how typed input used to leak back as
+            # commands after the prompt returned.
+            for byte in data:
+                if escape_pending:
+                    enter_char(byte)
+                    escape_pending = False
+                elif byte == 0x1E:  # Ctrl+Shift+6, then x aborts lookup
+                    enter_char(byte)
+                    escape_pending = True
+                elif byte == 3:  # Ctrl+C interrupts the running command
+                    pending.clear()
+                    out_filter.expect_echo("")
+                    safe_send("^C")
+                    enter_char(3)
+            return
+        if b"\x1e" in data:
+            head, _, tail = data.partition(b"\x1e")
+            if head:
+                process_items(editor.feed(head))
+            if pt is not None:
+                enter_char(0x1E)
+                escape_pending = True
+            if tail:
+                process_input(tail)
             return
         process_items(editor.feed(data))
 
@@ -905,7 +1214,8 @@ def handle_client(client, device_index, app_id, app_key,
 
     def flush_pending():
         nonlocal wake_echo
-        while pending and pt is not None and not out_filter.pager_active:
+        while pending and pt is not None and line is not None \
+                and not out_filter.pager_active:
             if out_filter.waiting_return:
                 # Logged out at Press RETURN. Only a key press wakes
                 # the console, enterCommand does nothing there. An
@@ -946,8 +1256,21 @@ def handle_client(client, device_index, app_id, app_key,
                                      port=pt_port)
                     # Set before subscribing so no output is lost.
                     candidate.on_output = forward
-                    name, prompt, line = _open_device(candidate,
-                                                      device_index)
+                    candidate.connect()
+                    candidate.start_reader()
+                    devices = None
+                    if selected is None or (menu_mode and selected_name):
+                        devices = list_devices(candidate)
+                        if selected is not None and not any(
+                                d["index"] == selected and
+                                d["name"] == selected_name
+                                for d in devices):
+                            # Topology changed while disconnected.
+                            selected = None
+                            selected_name = ""
+                        if selected is None and not devices:
+                            raise RuntimeError(
+                                "no device with a CLI in the topology yet")
                 except AuthError as exc:
                     end_reason = f"authentication failed: {exc}"
                     hold_error(str(exc))
@@ -979,21 +1302,31 @@ def handle_client(client, device_index, app_id, app_key,
                     delay = reconnect_delay
                     waiting_announced = False
                     last_wait_reason = ""
-                    out_filter.prompt = prompt
-                    out_filter._last_prompt = prompt
-                    editor.prompt = prompt
-                    verb = "reconnected to" if ever_connected \
-                        else "connected to"
-                    if not safe_send(f"ChaserTTY {__version__} {verb} "
-                                     f"{name} (Packet Tracer IPC)\r\n"):
-                        end_reason = "PuTTY disconnected before the banner"
-                        return
-                    if prompt:
-                        safe_send(prompt)
-                        if editor.line:
-                            safe_send(editor.line)
-                    ever_connected = True
-                    log(f"{verb} {name}")
+                    if selected is None:
+                        menu_devices = devices
+                        menu_input = ""
+                        ever_connected = True
+                        safe_send(f"ChaserTTY {__version__} connected "
+                                  "to Packet Tracer\r\n")
+                        show_menu()
+                        if menu_buffer:
+                            buffered = bytes(menu_buffer)
+                            menu_buffer.clear()
+                            process_menu_input(buffered)
+                    else:
+                        verb = "reconnected to" if ever_connected \
+                            else "connected to"
+                        if open_selected(selected, verb):
+                            ever_connected = True
+                            if editor.line:
+                                safe_send(editor.line)
+                        else:
+                            pt.close()
+                            pt = None
+                            if menu_mode:
+                                selected = None
+                                selected_name = ""
+                            retry_at = time.monotonic() + delay
             try:
                 data = incoming.get(timeout=0.1)
             except queue.Empty:
@@ -1034,8 +1367,9 @@ def handle_client(client, device_index, app_id, app_key,
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="ChaserTTY Packet Tracer PuTTY bridge")
-    parser.add_argument("--device-index", type=int, default=1,
-                        help="device index in the topology (Router0 is 1 in the test lab)")
+    parser.add_argument("--device-index", type=int, default=None,
+                        help="skip the device menu and open this topology "
+                             "index directly (fallback if listing fails)")
     parser.add_argument("--port", type=int, default=2323)
     parser.add_argument("--version", action="version",
                         version=f"ChaserTTY {__version__}")
@@ -1048,6 +1382,22 @@ def main(argv=None):
                  "Run: python tools/setup.py --force")
     if not app_key:
         sys.exit("[ChaserTTY] No APP_KEY found. Run: python tools/setup.py")
+    if args.device_index is None:
+        # Fallback: "device_index" in config.local.json skips the menu.
+        here = os.path.dirname(os.path.abspath(__file__))
+        for path in (os.environ.get("CHASERTTY_CONFIG", ""),
+                     os.path.join(os.path.dirname(here),
+                                  "config.local.json"),
+                     os.path.join(os.getcwd(), "config.local.json")):
+            if path and os.path.isfile(path):
+                try:
+                    with open(path, encoding=ENC) as fh:
+                        value = json.load(fh).get("device_index")
+                    if isinstance(value, int):
+                        args.device_index = value
+                except (OSError, ValueError):
+                    pass
+                break
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1059,7 +1409,9 @@ def main(argv=None):
                  "holds the port with its old key. Close it first, then "
                  "run start_chasertty.bat from the same folder as setup.")
     server.listen(5)
-    print(f"[ChaserTTY] listening on 127.0.0.1:{args.port} -> device index {args.device_index}",
+    target = (f"device index {args.device_index}"
+              if args.device_index is not None else "device menu")
+    print(f"[ChaserTTY] listening on 127.0.0.1:{args.port} -> {target}",
           flush=True)
     print("[ChaserTTY] PuTTY: Raw, 127.0.0.1, port "
           f"{args.port}. Local echo Force off, local line editing "
