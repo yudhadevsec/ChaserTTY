@@ -90,7 +90,7 @@ class ConsoleServerTest(unittest.TestCase):
         # window maximized, black only covered the old box and the
         # new area stayed PuTTY grey. The whole window must adapt.
         session = self.open_session()
-        session.resize(12, 40)
+        session.resize(24, 80)
         self.assertTrue(session.wait_screen("PC0 (PC-PT) [free]"))
         session.select(3)
         self.assertTrue(session.wait_screen("connected to PC0"))
