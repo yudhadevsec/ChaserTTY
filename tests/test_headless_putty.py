@@ -837,6 +837,15 @@ class DeviceMenuTest(unittest.TestCase):
                         "\n" + self.putty.screen())
         self.putty.settle()
         self.assertNotIn("--More--", self.putty.full_text())
+        # Ctrl+C quits the router pager clean too.
+        self.putty.type("show interfaces\r")
+        self.assertTrue(self.putty.wait_screen("--More--"))
+        self.putty.settle()
+        self.putty.type(b"\x03")
+        self.assertTrue(self.putty.wait_cursor("Router#"),
+                        "\n" + self.putty.screen())
+        self.putty.settle()
+        self.assertNotIn("--More--", self.putty.full_text())
 
     def test_ctrl_shift_6_aborts_domain_lookup(self):
         self.putty.select(2)
