@@ -340,6 +340,26 @@ class PagerCleanupExtraTest(unittest.TestCase):
             self.assertTrue(shown.startswith("\r\x1b[K"), repr(shown))
             self.assertFalse(f.pager_active)
 
+    def test_marker_with_blank_lines_after_activates_pager(self):
+        # Switch show ip int br stopped at --More-- and Enter never
+        # advanced: blank lines after the marker missed the old
+        # trailing pattern, the pager stayed inactive in the bridge,
+        # and Enter was swallowed while the device waited.
+        for chunk in ("FastEthernet0/22 down\n --More--\r\n\r\n",
+                      "FastEthernet0/22 down\n --More--\n\n",
+                      "FastEthernet0/22 down\n --More-- \r\n \r\n"):
+            f = bridge.OutputFilter()
+            shown = f.feed(chunk)
+            self.assertTrue(f.pager_active, repr(chunk))
+            self.assertTrue(f.more_shown, repr(chunk))
+            self.assertTrue(shown.endswith("--More-- "), repr(shown))
+            # Enter answer: one line, marker again, pager waits.
+            f.pager_key_sent()
+            shown = f.feed("\nFastEthernet0/23 down\n"
+                           " --More--\r\n\r\n")
+            self.assertIn("FastEthernet0/23", shown)
+            self.assertTrue(f.pager_active, repr(shown))
+
     def test_pager_key_sent_releases_keyboard(self):
         f = bridge.OutputFilter()
         f.feed("page one\n --More--\r\n")
