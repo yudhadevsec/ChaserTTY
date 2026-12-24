@@ -216,6 +216,8 @@ class FakeIOS:
             self._output(conn, " --More-")
             time.sleep(0.02)
             self._output(conn, "- ")
+        elif dev is not None and dev.get("pager_marker"):
+            self._output(conn, dev["pager_marker"])
         elif dev is not None and dev.get("marker_style") == "crlf":
             # Switch chunk shape from the real lab report: the marker
             # chunk ends with CRLF, not a trailing space. The bridge
@@ -243,6 +245,28 @@ class FakeIOS:
                                f"  Hardware is Lance, address is "
                                f"00d0.bc56.2801\n"
                                f"  MTU 1500 bytes, BW 100000 Kbit\n")
+            self._marker(conn, dev)
+        elif cmd == "show ip int br":
+            # Real lab bug: switch page ends at FastEthernet0/22 with
+            # lines still to come, marker chunk carries blank lines
+            # after it, and Enter must advance one line at a time.
+            dev["pager_page"] = 1
+            dev["pager_kind"] = "ipintbr"
+            dev["pager_lines"] = [
+                "FastEthernet0/23     unassigned      YES manual down"
+                "                  down",
+                "FastEthernet0/24     unassigned      YES manual down"
+                "                  down",
+                "Vlan1                unassigned      YES manual down"
+                "                  down",
+            ]
+            dev["pager_marker"] = " --More--\r\n\r\n"
+            self._output(conn, f"{command}\nInterface              "
+                               f"IP-Address      OK? Method Status\n"
+                               f"FastEthernet0/21     unassigned      "
+                               f"YES manual down                  down\n"
+                               f"FastEthernet0/22     unassigned      "
+                               f"YES manual down                  down\n")
             self._marker(conn, dev)
         elif cmd == "foobar":
             # Unknown word at EXEC: IOS tries a domain lookup and
@@ -296,6 +320,28 @@ class FakeIOS:
                                        f"{self.prompt_of(dev)}")
             elif byte == 3:  # Ctrl+C aborts the lookup too
                 dev["translating"] = False
+                self._output(conn, f"\n{self.prompt_of(dev)}")
+            return
+        if dev["pager_page"] and dev.get("pager_kind") == "ipintbr":
+            if byte in (13, 10):  # Enter: exactly one more line
+                line = dev["pager_lines"].pop(0)
+                self._output(conn, f"\n{line}\n")
+                if dev["pager_lines"]:
+                    self._marker(conn, dev)
+                else:
+                    dev["pager_page"] = 0
+                    dev.pop("pager_marker", None)
+                    self._output(conn, self.prompt_of(dev))
+            elif byte == 32:  # Space: the rest of the page
+                rest = "\n".join(dev["pager_lines"])
+                dev["pager_lines"] = []
+                dev["pager_page"] = 0
+                dev.pop("pager_marker", None)
+                self._output(conn, f"\n{rest}\n{self.prompt_of(dev)}")
+            elif byte in (113, 3):  # q or Ctrl+C quits the pager
+                dev["pager_page"] = 0
+                dev["pager_lines"] = []
+                dev.pop("pager_marker", None)
                 self._output(conn, f"\n{self.prompt_of(dev)}")
             return
         if dev["pager_page"]:
@@ -727,6 +773,70 @@ class DeviceMenuTest(unittest.TestCase):
         self.putty.type("show clock\r")
         self.assertTrue(self.putty.wait_screen("*05:44:00"))
         self.assertEqual(self.fake.commands[-1], "show clock")
+
+    def test_switch_ip_int_br_pager_enter_advances(self):
+        # Real lab bug: show ip int br on the switch stopped at
+        # --More-- after FastEthernet0/22 and Enter never advanced.
+        self.putty.select(2)
+        self.assertTrue(self.putty.wait_screen("connected to Switch0"))
+        self.assertTrue(self.putty.wait_cursor("Switch>"),
+                        "\n" + self.putty.screen())
+        self.putty.type("enable\r")
+        self.assertTrue(self.putty.wait_cursor("Switch#"),
+                        "\n" + self.putty.screen())
+        self.putty.type("show ip int br\r")
+        self.assertTrue(self.putty.wait_screen("--More--"))
+        self.putty.settle()
+        # Enter shows exactly one more line, marker comes back.
+        self.putty.type("\r")
+        self.assertTrue(self.putty.wait_screen("FastEthernet0/23"))
+        self.assertTrue(self.putty.wait_screen("--More--"))
+        self.putty.settle()
+        self.assertNotIn("FastEthernet0/24", self.putty.full_text())
+        self.putty.type("\r")
+        self.assertTrue(self.putty.wait_screen("FastEthernet0/24"))
+        self.assertTrue(self.putty.wait_screen("--More--"))
+        self.putty.settle()
+        # Space shows the rest and lands on a clean prompt.
+        self.putty.type(" ")
+        self.assertTrue(self.putty.wait_screen("Vlan1"))
+        self.assertTrue(self.putty.wait_cursor("Switch#"),
+                        "\n" + self.putty.screen())
+        self.putty.settle()
+        text = self.putty.full_text()
+        self.assertNotIn("--More--", text, "\n" + text)
+        self.assertNotIn("Invalid input", text, "\n" + text)
+        self.assertNotIn("Translating", text, "\n" + text)
+        # q quits the same pager clean.
+        self.putty.type("show ip int br\r")
+        self.assertTrue(self.putty.wait_screen("--More--"))
+        self.putty.settle()
+        self.putty.type("q")
+        self.assertTrue(self.putty.wait_cursor("Switch#"),
+                        "\n" + self.putty.screen())
+        self.putty.settle()
+        self.assertNotIn("--More--", self.putty.full_text())
+
+    def test_router_pager_enter_and_q(self):
+        self.putty.select(1)
+        self.assertTrue(self.putty.wait_screen("connected to Router0"))
+        self.assertTrue(self.putty.wait_cursor("Router>"),
+                        "\n" + self.putty.screen())
+        self.putty.type("enable\r")
+        self.assertTrue(self.putty.wait_cursor("Router#"),
+                        "\n" + self.putty.screen())
+        self.putty.type("show interfaces\r")
+        self.assertTrue(self.putty.wait_screen("--More--"))
+        self.putty.settle()
+        self.putty.type("\r")
+        self.assertTrue(self.putty.wait_screen("One more line"))
+        self.assertTrue(self.putty.wait_screen("--More--"))
+        self.putty.settle()
+        self.putty.type("q")
+        self.assertTrue(self.putty.wait_cursor("Router#"),
+                        "\n" + self.putty.screen())
+        self.putty.settle()
+        self.assertNotIn("--More--", self.putty.full_text())
 
     def test_ctrl_shift_6_aborts_domain_lookup(self):
         self.putty.select(2)
