@@ -98,6 +98,15 @@ class OutputFilterTest(unittest.TestCase):
         self.assertEqual(f.prompt, "Router#")
         self.assertFalse(f.busy)
 
+    def test_pc_prompt_is_not_waiting_input(self):
+        # Real PuTTY 2026-12-24: C:\> counted as an interactive
+        # question, so the idle background paint never fired at
+        # the first PC prompt and maximize stayed half grey.
+        f = bridge.OutputFilter()
+        f.feed("C:\\>")
+        self.assertFalse(f.waiting_input)
+        self.assertFalse(f.waiting_password)
+
     def test_configure_question_is_waiting_input(self):
         f = bridge.OutputFilter()
         f.expect_echo("conf")

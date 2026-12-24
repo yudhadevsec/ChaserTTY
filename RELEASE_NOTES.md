@@ -17,8 +17,9 @@ you type, like a real console.
   `C:\>` prompt, simulated PC commands (`ipconfig` and `ping`
   proven live). Never
   your Windows CMD. The black background covers the whole window
-  and adapts on resize or maximize. Colors reset at the menu,
-  `exit` leaves the PC.
+  and repaints within about two seconds after a resize or
+  maximize. The text grid follows your PuTTY Window setting.
+  Colors reset at the menu, `exit` leaves the PC.
 - Transcript logs in `logs/` relative to the working folder, one
   file per device per day, timestamped. Password prompt input
   never echoes, never enters history, and never reaches the log.

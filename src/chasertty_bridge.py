@@ -75,23 +75,29 @@ PC_PROMPT_RE = re.compile(r"^[A-Za-z]:\\[^>]*>$")
 DEVICE_PORT_BASE = 2331  # topology index 0 -> port 2331, and so on
 DEVICE_PORT_COUNT = 20  # direct ports cover topology indexes 0-19
 
-# PC command prompt CMD look, resize-proof. SGR 40 plus clear only
-# paints the cells that exist at that moment: open PuTTY small, enter
-# a PC, then maximize, and the newly exposed area kept PuTTY's own
-# grey background, a black box in a grey window (real test
-# 2026-12-24). OSC 11 in #rrggbb form did not fix it in PuTTY.
-# PuTTY's palette index 258 is its default background and 259 its
-# default bold background, so OSC 4 on those makes every default
-# cell, including area exposed by a later resize, black. OSC 11 in
-# rgb: form covers terminals that use dynamic colors instead.
-# Re-asserted when the PC prompt returns and periodically while the
-# PC session sits idle, so a resize adapts on its own. Raw TCP gives
-# no window size or resize event, so the palette is the mechanism
-# and the re-assert is the fallback for terminals that reset it.
+# PC command prompt CMD look, resize-proof. Probed on real PuTTY
+# 0.85, 2026-12-24: with a grey default background and the terminal
+# size locked (LockSize=0 in the saved session), maximizing leaves
+# the area outside the 80x24 grid grey, a black box in a grey
+# window. OSC 4 palette and OSC 11 dynamic colour changes are
+# ignored by that PuTTY, rectangle erase is unsupported, and the
+# alternate screen loses its text on maximize. What does paint the
+# whole window is erase-to-end-of-line starting at column 81 on
+# every row: PuTTY fills from there to the window edge with the
+# current background, even outside the grid. Erase below the cursor
+# fills the area under the prompt the same way. So the re-assert
+# below paints both, when the PC prompt returns and periodically
+# while idle, and a resize turns black within the interval with no
+# keypress needed. Raw TCP gives no resize event. Trade-off, seen
+# in the probe: a character sitting in column 80 of a full line is
+# erased by the paint, so PC banner lines stay under 80 columns.
 PC_BG_ON = ("\x1b]4;258;rgb:0000/0000/0000\x07"
             "\x1b]4;259;rgb:0000/0000/0000\x07"
             "\x1b]11;rgb:0000/0000/0000\x07"
             "\x1b[40m\x1b[37m")
+PC_BG_PAINT = ("\x1b7\x1b[40m"
+               + "".join(f"\x1b[{row};81H\x1b[K" for row in range(1, 61))
+               + "\x1b8" + PC_BG_ON + "\x1b[J")
 PC_BG_OFF = ("\x1b]104;258\x07\x1b]104;259\x07"
              "\x1b]111\x07\x1b[0m")
 PC_BG_REASSERT_INTERVAL = 2.0  # seconds, idle PC session only
@@ -405,7 +411,8 @@ class OutputFilter:
             or re.search(r"\[[^\]\n]+\][?:]?\s*$", tail)
             or re.search(r"\?\s*$", tail)) \
             and not self._more_shown \
-            and not PROMPT_RE.match(tail.strip())
+            and not PROMPT_RE.match(tail.strip()) \
+            and not PC_PROMPT_RE.match(tail.strip())
         if not self.waiting_input:
             self.waiting_password = False
         if "Press RETURN to get started" in text \
@@ -1216,7 +1223,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                 # erase below the cursor, so area exposed by a
                 # resize during the command turns black too. The
                 # prompt text sits before the cursor and survives.
-                send_client(PC_BG_ON + "\x1b[J")
+                send_client(PC_BG_PAINT)
             if menu_mode and out_filter.waiting_password \
                     and not password_hint_shown:
                 # Once per device visit. Exit typed here is a wrong
@@ -1532,7 +1539,8 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         out_filter.prompt = prompt
         out_filter._last_prompt = prompt
         editor.prompt = prompt
-        if not state and prompt and not PROMPT_RE.match(prompt.strip()):
+        if not state and prompt and not PROMPT_RE.match(prompt.strip()) \
+                and not PC_PROMPT_RE.match(prompt.strip()):
             # Opened straight into a question, e.g. the initial
             # configuration dialog on a fresh router. It must accept
             # an answer at once, and a Password: prompt must not echo.
@@ -1552,7 +1560,11 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         if menu_mode and not selected_pc:
             safe_send("Bridge commands: !send <config file>, "
                       "!broadcast <command> (asks first).\r\n")
-        if menu_mode:
+        if menu_mode and selected_pc:
+            # Short on purpose: the background paint erases column
+            # 80, so PC lines must not wrap at 80. See PC_BG_PAINT.
+            safe_send("Ctrl+] or exit returns to the device menu.\r\n")
+        elif menu_mode:
             safe_send("Ctrl+] returns to the device menu from any "
                       "prompt, including Password:. Ctrl+C does the "
                       "same at Password:. Exit twice also works from "
@@ -1947,7 +1959,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                     # typed line is never erased (guard above).
                     next_pc_bg_reassert = time.monotonic() \
                         + PC_BG_REASSERT_INTERVAL
-                    safe_send(PC_BG_ON + "\x1b[J")
+                    safe_send(PC_BG_PAINT)
                 if menu_mode and pt is not None and line is None \
                         and time.monotonic() >= next_menu_refresh:
                     # Dynamic discovery while the menu is open. Only

@@ -22,12 +22,12 @@ import chasertty_bridge as bridge  # noqa: E402
 class Terminal:
     """Small VT emulator: grid, scrollback, cursor, ESC[K/D/C/2J/H.
 
-    Backgrounds are modelled the way PuTTY behaves: a cell written
-    or erased under SGR 40 is black, a default cell takes the
-    palette default background (index 258, grey in the test config)
-    and recolors when OSC 4 changes that palette entry, and cells
-    exposed by a resize start as default cells. OSC 11 only counts
-    in rgb: form, the #rrggbb form did not work in real PuTTY.
+    Backgrounds are modelled the way real PuTTY 0.85 behaved in
+    the 2026-12-24 probe: OSC 4 palette and OSC 11 dynamic colour
+    changes are ignored, a default cell stays grey, cells exposed
+    by a resize start grey, and only SGR 40 erase paints black.
+    Erase-to-end-of-line from column 81 paints to the window edge
+    even outside an 80-column grid, which is the bridge paint.
     """
 
     def __init__(self, rows=24, cols=80):
@@ -38,6 +38,7 @@ class Terminal:
         self.cur_bg = None  # SGR background, None means default
         self.scrollback = []
         self.r = self.c = 0
+        self.saved = (0, 0)
         self._esc = ""
 
     def effective_bg(self, row, col):
@@ -70,28 +71,8 @@ class Terminal:
         self.c = min(self.c, cols - 1)
 
     def _osc(self, seq):
-        body = seq[2:-1]  # between ESC ] and BEL
-        parts = body.split(";")
-        if parts[0] == "4" and len(parts) >= 3 \
-                and parts[2].startswith("rgb:"):
-            channels = parts[2][4:].split("/")
-            color = "black" if all(
-                int(ch or "0", 16) == 0 for ch in channels) \
-                else parts[2]
-            self.palette[int(parts[1])] = color
-        elif parts[0] == "104":
-            if len(parts) >= 2 and parts[1].isdigit():
-                self.palette.pop(int(parts[1]), None)
-            else:
-                self.palette.clear()
-        elif parts[0] == "11" and len(parts) >= 2 \
-                and parts[1].startswith("rgb:"):
-            channels = parts[1][4:].split("/")
-            self.palette[258] = "black" if all(
-                int(ch or "0", 16) == 0 for ch in channels) \
-                else parts[1]
-        elif parts[0] == "111":
-            self.palette.pop(258, None)
+        # Probed real PuTTY ignores OSC 4 and OSC 11 colour changes.
+        pass
 
     def feed(self, text):
         for char in text:
@@ -103,7 +84,13 @@ class Terminal:
                         self._osc(self._esc)
                         self._esc = ""
                     continue
-                if char.isalpha() or char == "~":
+                if self._esc in ("\x1b7", "\x1b8"):
+                    if self._esc == "\x1b7":
+                        self.saved = (self.r, self.c)
+                    else:
+                        self.r, self.c = self.saved
+                    self._esc = ""
+                elif char.isalpha() or char == "~":
                     self._escape(self._esc)
                     self._esc = ""
                 continue
@@ -176,7 +163,12 @@ class Terminal:
                 elif param == "49":
                     self.cur_bg = None
         elif final == "H":
-            self.r = self.c = 0
+            parts = params.split(";")
+            if len(parts) == 2 and all(p.isdigit() for p in parts):
+                self.r = min(self.rows - 1, int(parts[0]) - 1)
+                self.c = min(self.cols - 1, int(parts[1]) - 1)
+            else:
+                self.r = self.c = 0
 
     def screen(self):
         lines = ["".join(row).rstrip() for row in self.grid]
