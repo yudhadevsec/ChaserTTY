@@ -14,10 +14,16 @@ The bridge echoes what you type, like a real console.
   typed characters stay off screen and out of command history.
 - Ctrl+] returns to the device menu from any state: pager, running
   command, question prompt, and `Password:` prompt. Typing `exit`
-  at `Password:` is just a wrong password and loops Bad passwords;
-  Ctrl+] is the way out, and the connect banner says so. Coming
-  back to a device still at `Password:` restores that prompt with
-  echo still off.
+  at `Password:` is just a wrong password and loops Bad passwords.
+  Ctrl+C at `Password:` also returns to the menu, and a one-time
+  hint names both keys. Returning to the menu keeps the Packet
+  Tracer connection, so the session no longer sits at Waiting to
+  reconnect after escaping a password prompt. Coming back to a
+  device still at `Password:` restores that prompt with echo off.
+- The device menu is dynamic. It re-checks the topology while open
+  and redraws only when the list changes; empty Enter or `r`
+  refreshes at once. Fresh routers still at the initial
+  configuration dialog are listed instead of hidden.
 
 Everything from v0.2.0 stays: device menu, exit twice to the menu,
 automatic reconnect, clean --More-- pager, arrow-key history, Tab
@@ -25,11 +31,12 @@ completion and ? help from Packet Tracer, Ctrl+Shift+6 then x.
 
 ## Tested
 
-- 84 tests pass without Packet Tracer. New headless PuTTY scenarios:
+- 86 tests pass without Packet Tracer. New headless PuTTY scenarios:
   conf question prompt with Enter, banner password with no echo and
-  no history, Bad passwords loop escaped with Ctrl+], return to a
-  device still at Password:, and Ctrl+] from pager and from a
-  domain lookup. All v0.2.0 scenarios still pass.
+  no history, Bad passwords loop escaped with Ctrl+] and Ctrl+C,
+  return to a device still at Password:, Ctrl+] from pager and from
+  a domain lookup, and a device added and removed while the menu is
+  open. All v0.2.0 scenarios still pass.
 
 ## Not tested yet
 

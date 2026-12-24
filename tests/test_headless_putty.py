@@ -157,7 +157,9 @@ class FakeIOS:
     def prompt_of(self, dev):
         base = dev["name"].rstrip("0123456789")
         return {"user": f"{base}>", "priv": f"{base}#",
-                "config": f"{base}(config)#", "logout": ""}[dev["mode"]]
+                "config": f"{base}(config)#", "logout": "",
+                "dialog": "Would you like to enter the initial "
+                          "configuration dialog? [yes/no]: "}[dev["mode"]]
 
     def start(self):
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -238,6 +240,10 @@ class FakeIOS:
         cmd = command.strip()
         if dev["mode"] == "logout":
             return  # logged out: commands do nothing, RETURN wakes it
+        if dev["mode"] == "dialog":
+            dev["mode"] = "user"
+            self._output(conn, f"\n{self.prompt_of(dev)}")
+            return
         if dev.get("awaiting") == "configure":
             dev["awaiting"] = None
             if cmd in ("", "terminal"):
@@ -515,7 +521,7 @@ class PuttySession:
             target=bridge.handle_client,
             args=(accepted, None, "net.chasertty.bridge", "test-key"),
             kwargs={"pt_port": fake.port, "reconnect_delay": 0.05,
-                    "max_delay": 0.1},
+                    "max_delay": 0.1, "menu_refresh_interval": 0.1},
             daemon=True).start()
 
     def _pump(self):
@@ -757,6 +763,37 @@ class DeviceMenuTest(unittest.TestCase):
         self.putty.select(1)
         self.assertTrue(self.putty.wait_screen("connected to Router0"))
         self.assertTrue(self.putty.wait_cursor("Router>"), "\n" + self.putty.screen())
+
+    def test_menu_dynamic_add_remove_and_dialog_device(self):
+        # Real lab: Router4-6 were fresh, sitting at the initial
+        # configuration dialog, and the menu hid them. A device added
+        # while the menu is open must appear on its own, a removed
+        # device must disappear, and opening the fresh one must let
+        # the user answer the dialog.
+        self.assertTrue(self.putty.wait_screen("Select device"))
+        self.fake.devices.append(
+            {"name": "Router1", "model": "ISR4321", "cli": True,
+             "mode": "dialog", "line_text": "", "pager_page": 0,
+             "marker_style": "space"})
+        self.assertTrue(self.putty.wait_screen("3. Router1 (ISR4321)"),
+                        "\n" + self.putty.full_text())
+        # Manual refresh with r redraws the current list.
+        before = self.putty.full_text().count("Select device")
+        self.putty.type("r\r")
+        self.assertTrue(self.putty.wait_count("Select device",
+                                              before + 1))
+        # Removing Switch0 shifts the list, Router1 becomes number 2.
+        self.fake.devices = [d for d in self.fake.devices
+                             if d["name"] != "Switch0"]
+        self.assertTrue(self.putty.wait_screen("2. Router1 (ISR4321)"),
+                        "\n" + self.putty.full_text())
+        self.putty.type("2\r")
+        self.assertTrue(self.putty.wait_screen("connected to Router1"))
+        self.assertTrue(self.putty.wait_screen("[yes/no]:"),
+                        "\n" + self.putty.full_text())
+        self.putty.type("no\r")
+        self.assertTrue(self.putty.wait_cursor("Router>"),
+                        "\n" + self.putty.screen())
 
     def test_switch_pager_history_tab_help(self):
         self.putty.select(2)
@@ -1067,6 +1104,38 @@ class DeviceMenuTest(unittest.TestCase):
                          "\n" + self.putty.full_text())
         self.putty.type("\r")
         self.assertTrue(self.putty.wait_cursor("Router>"),
+                        "\n" + self.putty.screen())
+
+    def test_ctrl_c_escapes_password_with_one_hint(self):
+        # Exit at Password: stays a password attempt. Ctrl+C is the
+        # second way out, and the hint shows once, not on every
+        # Bad passwords loop.
+        self.putty.select(1)
+        self.assertTrue(self.putty.wait_screen("connected to Router0"))
+        self.putty.type("banner-login\r")
+        self.assertTrue(self.putty.wait_screen(
+            "[ChaserTTY] Ctrl+] or Ctrl+C returns to the device menu."))
+        self.putty.settle()
+        self.putty.type("exit\r")
+        self.assertTrue(self.putty.wait_screen("Bad passwords"))
+        self.putty.settle()
+        self.putty.type("\r")
+        self.assertTrue(self.putty.wait_count("Password:", 3))
+        self.putty.settle()
+        self.assertEqual(
+            self.putty.full_text().count(
+                "Ctrl+] or Ctrl+C returns to the device menu"), 1,
+            "\n" + self.putty.full_text())
+        self.putty.type(b"\x03")  # Ctrl+C back to the menu
+        self.assertTrue(self.putty.wait_count("Select device", 2),
+                        "\n" + self.putty.full_text())
+        # Escape must not close the IPC connection. On real Packet
+        # Tracer that left the session stuck at Waiting to reconnect.
+        self.assertNotIn("Waiting to reconnect",
+                         self.putty.full_text())
+        self.putty.type("2\r")
+        self.assertTrue(self.putty.wait_screen("connected to Switch0"))
+        self.assertTrue(self.putty.wait_cursor("Switch>"),
                         "\n" + self.putty.screen())
 
     def test_ctrl_bracket_escapes_pager_and_busy(self):

@@ -651,6 +651,7 @@ class PTMP:
         self.mid = 1
         self.lock = threading.Lock()
         self.on_output = None  # callback(str) for TerminalLine outputWritten
+        self.output_uuid = None  # TerminalLine currently subscribed
         self.pending = {}  # msg_id -> [event, result_parts]
         self.reader_started = False
         self.send_lock = threading.Lock()
@@ -697,6 +698,13 @@ class PTMP:
                 slot[1] = parts
                 slot[0].set()
         elif kind == "103" and len(parts) > 6 and parts[4] == "outputWritten":
+            # Output from a device we left must not leak into the
+            # next session. Event fields carry the object uuid; when
+            # one is present and it is not the subscribed line, drop
+            # it. No uuid field at all (fake IOS in tests) passes.
+            uuids = [p for p in parts[1:4] if len(p) > 8]
+            if uuids and self.output_uuid not in uuids:
+                return
             if self.on_output:
                 self.on_output(parts[6])
         elif kind == "6":  # keep-alive
@@ -771,11 +779,42 @@ class PTMP:
         return parts[2:]
 
     def subscribe_output(self, class_name, object_uuid):
+        self.output_uuid = object_uuid
         self._send([104, class_name, object_uuid, "outputWritten", "true"])
+
+    def unsubscribe_output(self, class_name, object_uuid):
+        if self.output_uuid == object_uuid:
+            self.output_uuid = None
+        self._send([104, class_name, object_uuid, "outputWritten",
+                    "false"])
 
 
 def device_line(index):
     return [("network", []), ("getDeviceAt", [(4, index)]), ("getCommandLine", [])]
+
+
+def is_cli_prompt(prompt):
+    """True for an IOS console prompt or a question it is asking.
+
+    A fresh router sits at the initial configuration dialog, so its
+    prompt is "Would you like to enter the initial configuration
+    dialog? [yes/no]: " instead of Router>. Filtering on Router>
+    alone hid every freshly added device from the menu, proven live
+    2026-12-24: Router4, Router5, and Router6 all answered that
+    dialog prompt and were skipped. Password and username prompts
+    count too. A PC prompt such as C:\\> is not IOS and stays out.
+    """
+    text = (prompt or "").strip()
+    if not text:
+        return True  # logged out at Press RETURN, or banner password
+    if re.match(r"^[A-Za-z]:\\", text):
+        return False
+    return bool(
+        PROMPT_RE.match(text)
+        or re.search(r"(?i)\b(password|username)\s*:\s*$", text)
+        or re.search(r"\[[^\]\n]+\][?:]?\s*$", text)
+        or text.endswith("?")
+        or "Press RETURN to get started" in text)
 
 
 def list_devices(pt):
@@ -798,7 +837,7 @@ def list_devices(pt):
                                      ("getPrompt", [])])[-1]
         except Exception:  # noqa: BLE001 - no CLI on this device
             continue
-        if prompt and not PROMPT_RE.match(prompt.strip()):
+        if not is_cli_prompt(prompt):
             continue
         try:
             model = pt.call(base + [("getModel", [])])[-1]
@@ -811,11 +850,17 @@ def list_devices(pt):
 
 def format_menu(devices):
     lines = ["Devices with a CLI:"]
+    if not devices:
+        lines.append("  (none yet, add a device to the topology)")
     for number, device in enumerate(devices, 1):
         model = f" ({device['model']})" if device["model"] else ""
         lines.append(f"  {number}. {device['name']}{model}")
-    lines.append("Select device (number, Enter): ")
+    lines.append("Select device (number, Enter; r refresh): ")
     return "\r\n".join(lines)
+
+
+def devices_signature(devices):
+    return tuple((d["index"], d["name"], d["model"]) for d in devices)
 
 
 def _open_device(pt, device_index):
@@ -828,14 +873,14 @@ def _open_device(pt, device_index):
     prompt = pt.call(line + [("getPrompt", [])])[-1]
     line_uuid = pt.call(line + [("getObjectUuid", [])])[-1]
     pt.subscribe_output("TerminalLine", line_uuid)
-    return name, prompt, line
+    return name, prompt, line, line_uuid
 
 
 def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                   app_key="",
                   pt_host=PT_HOST, pt_port=PT_PORT,
                   reconnect_delay=1.0, max_delay=5.0,
-                  error_hold=120.0):
+                  error_hold=120.0, menu_refresh_interval=2.0):
     """Serve one PuTTY session, reconnecting to Packet Tracer as needed.
 
     Closing Packet Tracer, or connecting PuTTY before it is open, no
@@ -920,6 +965,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
 
     pt = None
     line = None
+    line_uuid = None
     # device_index None is menu mode: list devices, let the user pick,
     # Ctrl+] returns to the menu mid-session. A fixed index keeps the
     # old direct behavior, reconnecting to that device.
@@ -929,6 +975,8 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
     menu_devices = []
     menu_input = ""
     menu_buffer = bytearray()  # typed while the menu reconnects
+    next_menu_refresh = 0.0
+    password_hint_shown = False
     histories = {}
     saved_states = {}  # device name -> prompt state left via Ctrl+]
     escape_pending = False  # Ctrl+Shift+6 sent, next byte is escape char
@@ -940,6 +988,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
     retry_at = 0.0
 
     def forward(text):
+        nonlocal password_hint_shown
         if line is None:
             return  # menu is showing, device output is not ours
         if capture["active"]:
@@ -969,6 +1018,15 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                 cleaned += "\x1b[D" * (len(editor.line) - editor.pos)
         try:
             send_client(cleaned.replace("\r\n", "\n").replace("\n", "\r\n"))
+            if menu_mode and out_filter.waiting_password \
+                    and not password_hint_shown:
+                # Once per device visit. Exit typed here is a wrong
+                # password like a real console, so name the way out
+                # instead of letting the user feel trapped. Bad
+                # passwords loops must not repeat the hint.
+                password_hint_shown = True
+                send_client("\r\n[ChaserTTY] Ctrl+] or Ctrl+C returns "
+                            "to the device menu.\r\nPassword: ")
         except OSError as exc:
             log(f"could not send output to PuTTY: {exc}")
             client_dead.set()
@@ -1092,20 +1150,47 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                     escape_pending = True
 
     def show_menu():
-        safe_send(format_menu(menu_devices))
+        safe_send(format_menu(menu_devices) + menu_input)
+
+    def refresh_menu(force=False, prefix="\r\n"):
+        """Re-query the topology while the menu is open.
+
+        Redraw only when the device list changed, or when forced by
+        an empty Enter or r. Devices added or removed in Packet
+        Tracer appear without restarting the bridge or PuTTY. This
+        never runs inside a device, so a CLI session is not disturbed;
+        changes show when the user returns to the menu.
+        """
+        nonlocal menu_devices
+        if pt is None or line is not None:
+            return False
+        try:
+            devices = list_devices(pt)
+        except Exception:  # noqa: BLE001 - keep the list we have
+            return False
+        if not force and devices_signature(devices) == \
+                devices_signature(menu_devices):
+            return False
+        menu_devices = devices
+        safe_send(prefix)
+        show_menu()
+        return True
 
     def open_selected(index, verb="connected to"):
         """Open device index on the current PT connection. True on success."""
-        nonlocal line, selected, selected_name, escape_pending
+        nonlocal line, line_uuid, selected, selected_name, escape_pending
+        nonlocal password_hint_shown
         escape_pending = False
+        password_hint_shown = False
         try:
-            name, prompt, new_line = _open_device(pt, index)
+            name, prompt, new_line, new_uuid = _open_device(pt, index)
         except Exception as exc:  # noqa: BLE001
             safe_send(f"\r\n[ChaserTTY] Could not open device: {exc}\r\n")
             return False
         if selected_name:
             histories[selected_name] = editor.history
-        selected, selected_name, line = index, name, new_line
+        selected, selected_name = index, name
+        line, line_uuid = new_line, new_uuid
         state = saved_states.pop(name, None)
         if state:
             # Left mid-prompt via Ctrl+]: the device still waits
@@ -1127,14 +1212,26 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         out_filter.prompt = prompt
         out_filter._last_prompt = prompt
         editor.prompt = prompt
+        if not state and prompt and not PROMPT_RE.match(prompt.strip()):
+            # Opened straight into a question, e.g. the initial
+            # configuration dialog on a fresh router. It must accept
+            # an answer at once, and a Password: prompt must not echo.
+            out_filter.waiting_input = True
+            out_filter.waiting_password = bool(re.search(
+                r"(?i)\bpassword\s*:\s*$", prompt.strip()))
+            out_filter.last_line = prompt
+            editor.secret = out_filter.waiting_password
+            editor.record_history = False
         safe_send(f"ChaserTTY {__version__} {verb} {name} "
                   "(Packet Tracer IPC)\r\n")
         if menu_mode:
             safe_send("Ctrl+] returns to the device menu from any "
-                      "prompt, including Password:. Exit twice also "
-                      "works from the user prompt.\r\n")
+                      "prompt, including Password:. Ctrl+C does the "
+                      "same at Password:. Exit twice also works from "
+                      "the user prompt.\r\n")
         if state and state["waiting_password"]:
-            safe_send("Password: ")
+            safe_send("[ChaserTTY] Ctrl+] or Ctrl+C returns to the "
+                      "device menu.\r\nPassword: ")
         elif state and state["waiting_input"] and state["last_line"]:
             safe_send(state["last_line"].strip() + " ")
         elif state and state["pager"]:
@@ -1142,13 +1239,17 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         elif state and state["waiting_return"]:
             safe_send("Press RETURN to get started.\r\n")
         elif prompt:
+            if menu_mode and out_filter.waiting_password:
+                password_hint_shown = True
+                safe_send("[ChaserTTY] Ctrl+] or Ctrl+C returns to "
+                          "the device menu.\r\n")
             safe_send(prompt)
         log(f"{verb} {name}")
         return True
 
     def back_to_menu():
-        nonlocal pt, line, selected, selected_name, menu_input
-        nonlocal escape_pending
+        nonlocal line, line_uuid, selected, selected_name, menu_input
+        nonlocal escape_pending, next_menu_refresh, out_filter
         escape_pending = False
         if selected_name:
             histories[selected_name] = editor.history
@@ -1163,6 +1264,12 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
             }
         editor.secret = False
         editor.record_history = True
+        editor.prompt = ""
+        # Fresh filter for the menu and the next device. The saved
+        # state above restores this device if the user returns to it.
+        # Without this, pager or password state from the device just
+        # left leaked into the next one.
+        out_filter = OutputFilter()
         pending.clear()
         editor.line = ""
         editor.pos = 0
@@ -1170,10 +1277,25 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         selected = None
         selected_name = ""
         line = None
-        if pt is not None:
-            pt.close()  # drops the output subscription with it
-            pt = None
+        # Keep the IPC connection. Closing it here and reconnecting
+        # broke the escape from a password prompt on real Packet
+        # Tracer 2026-12-24: the session sat at "Packet Tracer
+        # disconnected. Waiting to reconnect" and never reached the
+        # menu. Unsubscribe from this device output instead and show
+        # a freshly queried menu at once. Reconnect is only for
+        # Packet Tracer really closing.
+        if pt is not None and line_uuid is not None:
+            try:
+                pt.unsubscribe_output("TerminalLine", line_uuid)
+            except Exception:  # noqa: BLE001 - output filter guards
+                pass
+        line_uuid = None
         safe_send("\r\n")
+        if pt is not None and not pt.closed.is_set():
+            if not refresh_menu(force=True, prefix=""):
+                show_menu()
+            next_menu_refresh = time.monotonic() \
+                + menu_refresh_interval
 
     def process_menu_input(data):
         nonlocal menu_input, menu_devices
@@ -1183,19 +1305,27 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                 safe_send("\r\n")
                 choice = menu_input.strip()
                 menu_input = ""
-                if choice.isdigit() and \
-                        1 <= int(choice) <= len(menu_devices):
-                    device = menu_devices[int(choice) - 1]
-                    if open_selected(device["index"]):
+                if choice.lower() in ("", "r"):
+                    # Manual refresh: re-query the topology now.
+                    if not refresh_menu(force=True, prefix=""):
+                        show_menu()
+                    return
+                if choice.isdigit():
+                    # The topology may have changed since the list was
+                    # drawn. If it did, redraw and let the user pick
+                    # from the current list instead of opening the
+                    # wrong device by a stale number.
+                    if refresh_menu(prefix=""):
                         return
-                    try:
-                        menu_devices = list_devices(pt)
-                    except Exception:  # noqa: BLE001
-                        menu_devices = []
-                elif choice:
-                    safe_send("[ChaserTTY] Type a number from the "
-                              "list.\r\n")
-                show_menu()
+                    if 1 <= int(choice) <= len(menu_devices):
+                        device = menu_devices[int(choice) - 1]
+                        if open_selected(device["index"]):
+                            return
+                        refresh_menu(force=True, prefix="")
+                        return
+                safe_send("[ChaserTTY] Type a number from the "
+                          "list, or r to refresh.\r\n")
+                refresh_menu(force=True, prefix="")
                 return
             if byte in (8, 127):
                 if menu_input:
@@ -1222,6 +1352,19 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
             if head:
                 process_input(head)
             if line is not None:
+                back_to_menu()
+            if tail:
+                process_input(tail)
+            return
+        if menu_mode and out_filter.waiting_password and b"\x03" in data:
+            # Ctrl+C at Password: returns to the menu, like Ctrl+].
+            # Exit typed there stays a password attempt, as on a real
+            # console, since a password can be the word exit. Outside
+            # the password prompt Ctrl+C keeps its normal meaning.
+            head, _, tail = data.partition(b"\x03")
+            if head:
+                process_input(head)
+            if line is not None and out_filter.waiting_password:
                 back_to_menu()
             if tail:
                 process_input(tail)
@@ -1368,7 +1511,8 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                             # Topology changed while disconnected.
                             selected = None
                             selected_name = ""
-                        if selected is None and not devices:
+                        if selected is None and not devices \
+                                and not menu_mode:
                             raise RuntimeError(
                                 "no device with a CLI in the topology yet")
                 except AuthError as exc:
@@ -1409,6 +1553,8 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                         safe_send(f"ChaserTTY {__version__} connected "
                                   "to Packet Tracer\r\n")
                         show_menu()
+                        next_menu_refresh = time.monotonic() \
+                            + menu_refresh_interval
                         if menu_buffer:
                             buffered = bytes(menu_buffer)
                             menu_buffer.clear()
@@ -1437,6 +1583,13 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                                   "for Packet Tracer")
                 return
             try:
+                if menu_mode and pt is not None and line is None \
+                        and time.monotonic() >= next_menu_refresh:
+                    # Dynamic discovery while the menu is open. Only
+                    # a changed list redraws, typed input is kept.
+                    next_menu_refresh = time.monotonic() \
+                        + menu_refresh_interval
+                    refresh_menu()
                 if data:
                     process_input(data)
                 flush_pending()
