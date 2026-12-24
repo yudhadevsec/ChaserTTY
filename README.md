@@ -6,6 +6,9 @@ ChaserTTY lets you open the CLI of a simulated Packet Tracer device in PuTTY,
 like a real console cable. You type IOS commands in PuTTY, they run on the
 device inside Packet Tracer, and the output comes back to PuTTY.
 
+Set PuTTY local echo to Force off and local line editing to Force off
+before you connect. The bridge echoes what you type, like a real console.
+
 ## How it works
 
 ```text
@@ -74,7 +77,11 @@ Select device (number, Enter):
 ```
 
 Press Ctrl+] inside a session to return to the device menu and pick
-another device, without restarting the bridge or closing PuTTY.
+another device, without restarting the bridge or closing PuTTY. It
+works from any prompt: the pager, a running command, a question such
+as `Configuring from terminal, memory, or network [terminal]?`, and
+the `Password:` prompt. Passwords are never echoed on screen and
+never enter command history.
 Exiting twice does the same: the first `exit` from `Router#` logs the
 console out like a real console, Press RETURN lands back at `Router>`,
 and `exit` from there returns to the device menu. Command history is

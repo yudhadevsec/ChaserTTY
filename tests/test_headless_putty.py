@@ -238,6 +238,32 @@ class FakeIOS:
         cmd = command.strip()
         if dev["mode"] == "logout":
             return  # logged out: commands do nothing, RETURN wakes it
+        if dev.get("awaiting") == "configure":
+            dev["awaiting"] = None
+            if cmd in ("", "terminal"):
+                dev["mode"] = "config"
+                self._output(conn, f"\nEnter configuration commands, "
+                                   f"one per line.  End with CNTL/Z.\n"
+                                   f"{self.prompt_of(dev)}")
+            else:
+                self._output(conn, f"\n% Invalid input\n"
+                                   f"{self.prompt_of(dev)}")
+            return
+        if dev.get("awaiting") == "password":
+            dev["awaiting"] = None
+            if cmd == "testpass":
+                dev["mode"] = "user"
+                dev["banner"] = False
+                self._output(conn, f"\n{self.prompt_of(dev)}")
+            else:
+                # Bad password: back to Press RETURN, banner and
+                # password prompt again on wake. Typing exit here is
+                # just a wrong password, the trap from the real lab.
+                dev["mode"] = "logout"
+                dev["banner"] = True
+                self._output(conn, "\n% Bad passwords\n\n\n\n"
+                                   "Press RETURN to get started.\n")
+            return
         if cmd == "show version":
             dev["pager_page"] = 1
             dev["pager_kind"] = "version"
@@ -296,6 +322,17 @@ class FakeIOS:
             self._output(conn, f"{command}\n\n\n{dev['name'].rstrip('0123456789')} con0 is now "
                                f"available\n\n\nPress RETURN to get "
                                f"started.\n\n\n")
+        elif cmd == "conf":
+            # Abbreviated configure asks where from. The question
+            # prompt must accept typing, Enter picks terminal.
+            dev["awaiting"] = "configure"
+            self._output(conn, f"{command}\nConfiguring from terminal, "
+                               f"memory, or network [terminal]? ")
+        elif cmd == "banner-login":
+            dev["awaiting"] = "password"
+            self._output(conn, f"{command}\n\nPress RETURN to get "
+                               f"started.\n\n\nDilarang masuk\n\n"
+                               f"User Access Verification\n\nPassword: ")
         elif cmd in ("configure terminal", "conf t"):
             dev["mode"] = "config"
             self._output(conn, f"{command}\nEnter configuration commands, "
@@ -312,8 +349,15 @@ class FakeIOS:
     def _enter_char(self, conn, dev, byte):
         if dev["mode"] == "logout":
             if byte in (13, 10):
-                dev["mode"] = "user"
-                self._output(conn, f"\n{self.prompt_of(dev)}")
+                if dev.get("banner"):
+                    dev["mode"] = "user"
+                    dev["awaiting"] = "password"
+                    self._output(conn, "\n\nDilarang masuk\n\n"
+                                       "User Access Verification\n\n"
+                                       "Password: ")
+                else:
+                    dev["mode"] = "user"
+                    self._output(conn, f"\n{self.prompt_of(dev)}")
             return
         if dev.get("translating"):
             if byte == 0x1E:  # Ctrl+Shift+6 arms the escape character
@@ -944,6 +988,110 @@ class DeviceMenuTest(unittest.TestCase):
         self.assertTrue(self.putty.wait_cursor("Router>show clock"),
                         "\n" + self.putty.screen())
 
+
+
+    def test_conf_question_prompt_accepts_enter(self):
+        # Real lab bug: R1#conf asks Configuring from terminal,
+        # memory, or network [terminal]? and typing did nothing.
+        self.putty.select(1)
+        self.assertTrue(self.putty.wait_screen("connected to Router0"))
+        self.putty.type("enable\r")
+        self.assertTrue(self.putty.wait_cursor("Router#"),
+                        "\n" + self.putty.screen())
+        self.putty.type("conf\r")
+        self.assertTrue(self.putty.wait_screen("[terminal]?"))
+        self.putty.settle()
+        self.putty.type("\r")  # Enter picks terminal
+        self.assertTrue(self.putty.wait_cursor("Router(config)#"),
+                        "\n" + self.putty.screen())
+
+    def test_password_prompt_no_echo_and_ctrl_bracket_escapes(self):
+        # Real lab bug: password typed at the banner prompt showed
+        # on screen, and exit there looped Bad passwords with no
+        # way back to the device menu.
+        self.putty.select(1)
+        self.assertTrue(self.putty.wait_screen("connected to Router0"))
+        self.putty.type("banner-login\r")
+        self.assertTrue(self.putty.wait_screen("Password:"))
+        self.putty.settle()
+        self.putty.type("testpass")
+        self.putty.settle()
+        self.assertNotIn("testpass", self.putty.full_text(),
+                         "\n" + self.putty.full_text())
+        self.putty.type("\r")
+        self.assertTrue(self.putty.wait_cursor("Router>"),
+                        "\n" + self.putty.screen())
+        # Password is not in history either.
+        self.putty.type(b"\x1b[A")
+        self.putty.settle()
+        self.assertNotIn("testpass", self.putty.cursor_line())
+        self.putty.type(b"\x03")
+        self.putty.settle()
+        # Wrong password loops to Press RETURN and the banner again.
+        self.putty.type("banner-login\r")
+        self.assertTrue(self.putty.wait_count("Password:", 2))
+        self.putty.settle()
+        self.putty.type("exit\r")
+        self.assertTrue(self.putty.wait_screen("Bad passwords"))
+        self.putty.settle()
+        self.putty.type("\r")
+        self.assertTrue(self.putty.wait_count("Password:", 3))
+        self.putty.settle()
+        # Ctrl+] escapes the password prompt back to the menu.
+        self.putty.type(b"\x1d")
+        self.assertTrue(self.putty.wait_count("Select device", 2),
+                        "\n" + self.putty.full_text())
+        self.putty.type("2\r")
+        self.assertTrue(self.putty.wait_screen("connected to Switch0"))
+        self.assertTrue(self.putty.wait_cursor("Switch>"),
+                        "\n" + self.putty.screen())
+
+
+    def test_return_to_device_still_at_password_prompt(self):
+        # Leaving via Ctrl+] and coming back: the device still waits
+        # at Password:, so typing must stay secret there too.
+        self.putty.select(1)
+        self.assertTrue(self.putty.wait_screen("connected to Router0"))
+        self.putty.type("banner-login\r")
+        self.assertTrue(self.putty.wait_screen("Password:"))
+        self.putty.settle()
+        self.putty.type(b"\x1d")
+        self.assertTrue(self.putty.wait_count("Select device", 2))
+        self.putty.type("1\r")
+        self.assertTrue(self.putty.wait_count("Password:", 2),
+                        "\n" + self.putty.full_text())
+        self.putty.settle()
+        self.putty.type("testpass")
+        self.putty.settle()
+        self.assertEqual(self.putty.full_text().count("testpass"), 0,
+                         "\n" + self.putty.full_text())
+        self.putty.type("\r")
+        self.assertTrue(self.putty.wait_cursor("Router>"),
+                        "\n" + self.putty.screen())
+
+    def test_ctrl_bracket_escapes_pager_and_busy(self):
+        # Ctrl+] must work from every state, pager and busy too.
+        self.putty.select(1)
+        self.assertTrue(self.putty.wait_screen("connected to Router0"))
+        self.putty.type("enable\r")
+        self.assertTrue(self.putty.wait_cursor("Router#"),
+                        "\n" + self.putty.screen())
+        self.putty.type("show version\r")
+        self.assertTrue(self.putty.wait_screen("--More--"))
+        self.putty.settle()
+        self.putty.type(b"\x1d")
+        self.assertTrue(self.putty.wait_count("Select device", 2),
+                        "\n" + self.putty.full_text())
+        # Router0 is still in its pager, so busy is tested on Switch0.
+        self.putty.type("2\r")
+        self.assertTrue(self.putty.wait_screen("connected to Switch0"))
+        self.putty.settle()
+        self.putty.type("foobar\r")
+        self.assertTrue(self.putty.wait_screen("Translating"))
+        self.putty.settle()
+        self.putty.type(b"\x1d")
+        self.assertTrue(self.putty.wait_count("Select device", 3),
+                        "\n" + self.putty.full_text())
 
     def test_exit_twice_returns_to_menu(self):
         self.putty.select(1)

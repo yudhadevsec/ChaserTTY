@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 PT_HOST, PT_PORT = "127.0.0.1", 39000
 ENC = "utf-8"
@@ -94,13 +94,17 @@ class OutputFilter:
         self._pager_seen = False  # marker seen since the last prompt
         self.prompt = ""       # current device prompt, e.g. Router#
         self.waiting_input = False  # device asked a question, e.g. Password:
+        self.waiting_password = False  # question is a password, no echo
         self.waiting_return = False  # logged out, Press RETURN to start
+        self.last_line = ""  # last output line, prompts can split chunks
 
     def expect_echo(self, command):
         self._echo = command.strip() or None
         self._pending = ""
         self._awaiting = True
         self.waiting_input = False
+        self.waiting_password = False
+        self.last_line = ""
 
     def feed(self, text):
         if self._echo:
@@ -252,11 +256,30 @@ class OutputFilter:
             self._pager_seen = True
         else:
             self._pager_waiting = False
-        tail = text.rstrip("\r\n").rsplit("\n", 1)[-1]
-        self.waiting_input = bool(re.search(
-            r"(?i)(password|username|confirm|\[yes/no\]|\[confirm\])"
-            r"[^ \n]*[ :\]]*$", tail)) and not self._more_shown
-        if "Press RETURN to get started" in text:
+        # Interactive prompts after a command: Password:, Username:,
+        # [yes/no]:, [confirm], and questions with a bracket default
+        # such as Configuring from terminal, memory, or network
+        # [terminal]? Missing that last shape left the bridge in the
+        # busy branch, so typing at the question did nothing. Track
+        # the last line across chunks, a prompt can split anywhere.
+        self.last_line = (self.last_line + text).rsplit("\n", 1)[-1][-300:]
+        tail = self.last_line.rstrip()
+        self.waiting_password = bool(re.search(
+            r"(?i)\bpassword\s*:\s*$", tail))
+        self.waiting_input = bool(
+            self.waiting_password
+            or re.search(r"(?i)\busername\s*:\s*$", tail)
+            or re.search(r"\[[^\]\n]+\][?:]?\s*$", tail)
+            or re.search(r"\?\s*$", tail)) \
+            and not self._more_shown \
+            and not PROMPT_RE.match(tail.strip())
+        if not self.waiting_input:
+            self.waiting_password = False
+        if "Press RETURN to get started" in text \
+                and not self.waiting_input:
+            # A banner can print Press RETURN before its Password:
+            # prompt in the same chunk. That is not logout, and
+            # treating it as one deadlocked the queued password.
             # Console logout. No prompt follows until RETURN is
             # pressed, so the command queue must not wait for one:
             # Enter would sit queued forever and the screen stays
@@ -336,8 +359,12 @@ class LineEditor:
         self._saved = ""
         self._esc = b""        # partial escape sequence
         self._swallow_lf = False
+        self.secret = False    # password prompt: never echo typed chars
+        self.record_history = True  # answers to questions are not history
 
     def redraw(self):
+        if self.secret:
+            return ""
         text = "\r" + self.prompt + self.line + "\x1b[K"
         if self.pos < len(self.line):
             text += "\x1b[D" * (len(self.line) - self.pos)
@@ -398,14 +425,17 @@ class LineEditor:
                 if byte == 0x0D:
                     self._swallow_lf = True
                 command = self.line
-                if command.strip():
+                if command.strip() and self.record_history \
+                        and not self.secret:
                     self.history.append(command)
+                self.secret = False
                 self.line = ""
                 self.pos = 0
                 self._hist_index = None
                 items.append(("send", "\r\n"))
                 items.append(("command", command))
             elif byte == 0x03:  # Ctrl+C
+                self.secret = False
                 self.line = ""
                 self.pos = 0
                 self._hist_index = None
@@ -419,9 +449,16 @@ class LineEditor:
             elif byte == 0x1E:  # Ctrl+Shift+6, IOS escape character
                 items.append(("ctrl_shift_6", ""))
             elif byte == 0x09:  # Tab
-                items.append(("tab", ""))
+                if not self.secret:
+                    items.append(("tab", ""))
             elif byte in (0x08, 0x7F):  # Backspace
-                items += self._backspace()
+                if self.secret:
+                    if self.pos:
+                        self.line = self.line[:self.pos - 1] \
+                            + self.line[self.pos:]
+                        self.pos -= 1
+                else:
+                    items += self._backspace()
             elif byte == 0x01:  # Ctrl+A, start of line
                 items += self._move(0)
             elif byte == 0x05:  # Ctrl+E, end of line
@@ -436,7 +473,11 @@ class LineEditor:
                 items += self._history_move(1)
             elif byte == 0x15:  # Ctrl+U, clear line
                 self._hist_index = None
-                items += self._set_line("")
+                if self.secret:
+                    self.line = ""
+                    self.pos = 0
+                else:
+                    items += self._set_line("")
             elif byte == 0x0B:  # Ctrl+K, delete to end of line
                 self.line = self.line[:self.pos]
                 items.append(("send", "\x1b[K"))
@@ -459,14 +500,21 @@ class LineEditor:
                     items.append(("send",
                                   "\x1b[D" * (len(self.line) - self.pos)))
             elif byte == 0x3F:  # ? asks IOS for help, it is never typed
-                items.append(("help", ""))
+                if self.secret:
+                    self.line = self.line[:self.pos] + "?" \
+                        + self.line[self.pos:]
+                    self.pos += 1
+                else:
+                    items.append(("help", ""))
             elif 0x20 <= byte <= 0x7E:
                 char = chr(byte)
                 tail = self.line[self.pos:]
                 self.line = self.line[:self.pos] + char + tail
                 self.pos += 1
                 self._hist_index = None
-                if tail:
+                if self.secret:
+                    pass  # password characters never reach the screen
+                elif tail:
                     items.append(("send", char + tail
                                   + "\x1b[D" * len(tail)))
                 else:
@@ -537,6 +585,8 @@ class LineEditor:
         return "ignore", j + 1
 
     def _escape_action(self, name):
+        if self.secret:
+            return []
         if name == "up":
             return self._history_move(-1)
         if name == "down":
@@ -880,6 +930,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
     menu_input = ""
     menu_buffer = bytearray()  # typed while the menu reconnects
     histories = {}
+    saved_states = {}  # device name -> prompt state left via Ctrl+]
     escape_pending = False  # Ctrl+Shift+6 sent, next byte is escape char
     out_filter = OutputFilter()
     delay = reconnect_delay
@@ -897,6 +948,8 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
             return
         was_busy = out_filter.busy
         cleaned = out_filter.feed(text)
+        editor.secret = out_filter.waiting_password
+        editor.record_history = not out_filter.waiting_input
         if out_filter.waiting_return:
             editor.prompt = ""  # logged out, no prompt to redraw
         elif out_filter.prompt:
@@ -977,7 +1030,8 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
     def do_tab():
         prefix = editor.line[:editor.pos]
         if pt is None or out_filter.busy or not prefix.strip():
-            safe_send("\a" + editor.redraw())
+            safe_send("\a" if out_filter.waiting_input
+                      else "\a" + editor.redraw())
             return
         captured = query_device(prefix, b"\t")
         completed = parse_completion(captured, editor.prompt)
@@ -987,7 +1041,8 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
     def do_help():
         prefix = editor.line[:editor.pos]
         if pt is None or out_filter.busy:
-            safe_send("\a" + editor.redraw())
+            safe_send("\a" if out_filter.waiting_input
+                      else "\a" + editor.redraw())
             return
         captured = query_device(prefix, b"?")
         help_text = parse_help(captured, editor.prompt, prefix)
@@ -1051,6 +1106,21 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         if selected_name:
             histories[selected_name] = editor.history
         selected, selected_name, line = index, name, new_line
+        state = saved_states.pop(name, None)
+        if state:
+            # Left mid-prompt via Ctrl+]: the device still waits
+            # there, so restore that state instead of pretending a
+            # fresh prompt. Typing would otherwise echo a password.
+            out_filter.waiting_input = state["waiting_input"]
+            out_filter.waiting_password = state["waiting_password"]
+            out_filter.waiting_return = state["waiting_return"]
+            out_filter.last_line = state["last_line"]
+            out_filter._awaiting = state["busy"]
+            out_filter._pager_waiting = state["pager"]
+            out_filter._more_shown = state["pager"]
+            out_filter._pager_seen = state["pager"]
+            editor.secret = state["waiting_password"]
+            editor.record_history = not state["waiting_input"]
         editor.history = histories.get(name, [])
         editor.line = ""
         editor.pos = 0
@@ -1060,9 +1130,18 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         safe_send(f"ChaserTTY {__version__} {verb} {name} "
                   "(Packet Tracer IPC)\r\n")
         if menu_mode:
-            safe_send("Ctrl+] or exit twice returns to the device "
-                      "menu.\r\n")
-        if prompt:
+            safe_send("Ctrl+] returns to the device menu from any "
+                      "prompt, including Password:. Exit twice also "
+                      "works from the user prompt.\r\n")
+        if state and state["waiting_password"]:
+            safe_send("Password: ")
+        elif state and state["waiting_input"] and state["last_line"]:
+            safe_send(state["last_line"].strip() + " ")
+        elif state and state["pager"]:
+            safe_send(" --More-- ")
+        elif state and state["waiting_return"]:
+            safe_send("Press RETURN to get started.\r\n")
+        elif prompt:
             safe_send(prompt)
         log(f"{verb} {name}")
         return True
@@ -1073,6 +1152,17 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         escape_pending = False
         if selected_name:
             histories[selected_name] = editor.history
+            saved_states[selected_name] = {
+                "waiting_input": out_filter.waiting_input,
+                "waiting_password": out_filter.waiting_password,
+                "waiting_return": out_filter.waiting_return,
+                "last_line": out_filter.last_line,
+                "busy": out_filter.busy,
+                "pager": out_filter.pager_active
+                or out_filter.more_shown or out_filter.pager_seen,
+            }
+        editor.secret = False
+        editor.record_history = True
         pending.clear()
         editor.line = ""
         editor.pos = 0
@@ -1123,6 +1213,19 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
             else:
                 menu_buffer.extend(data)
             return
+        if menu_mode and b"\x1d" in data:
+            # Ctrl+] always returns to the menu: pager, busy, a
+            # question, and the password prompt included. Without
+            # this, exit typed at Password: looped Bad passwords
+            # and there was no way back to the device menu.
+            head, _, tail = data.partition(b"\x1d")
+            if head:
+                process_input(head)
+            if line is not None:
+                back_to_menu()
+            if tail:
+                process_input(tail)
+            return
         if escape_pending:
             # Byte after Ctrl+Shift+6, usually x. It belongs to the
             # device, not the line editor.
@@ -1130,9 +1233,6 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
             escape_pending = False
             if len(data) > 1:
                 process_input(data[1:])
-            return
-        if menu_mode and b"\x1d" in data and not out_filter.pager_active:
-            back_to_menu()
             return
         if pt is not None and (out_filter.pager_active
                                or out_filter.more_shown
