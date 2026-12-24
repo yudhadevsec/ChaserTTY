@@ -85,6 +85,48 @@ class ConsoleServerTest(unittest.TestCase):
         session.type("exit\r")
         self.assertTrue(session.wait_screen("Select device"))
 
+    def test_pc_background_full_after_resize(self):
+        # Real test 2026-12-24: PuTTY opened small, PC entered,
+        # window maximized, black only covered the old box and the
+        # new area stayed PuTTY grey. The whole window must adapt.
+        session = self.open_session()
+        session.resize(12, 40)
+        self.assertTrue(session.wait_screen("PC0 (PC-PT) [free]"))
+        session.select(3)
+        self.assertTrue(session.wait_screen("connected to PC0"))
+        self.assertTrue(session.wait_background("black"),
+                        session.screen())
+        session.type("ipconfig\r")
+        self.assertTrue(session.wait_screen("IPv4 Address: 0.0.0.0"))
+        time.sleep(0.5)
+        # Maximize: newly exposed rows and columns turn black too,
+        # output and the fresh prompt survive the resize.
+        session.resize(40, 120)
+        self.assertTrue(session.wait_background("black"),
+                        session.screen())
+        self.assertEqual(session.screen().count("C:\\>"), 2,
+                         session.screen())
+        self.assertIn("IPv4 Address: 0.0.0.0", session.screen())
+        # Resize again with a half-typed line: background adapts,
+        # the typed line is not erased by the re-assert.
+        session.type("pin")
+        time.sleep(0.3)
+        session.resize(30, 100)
+        self.assertTrue(session.wait_background("black"),
+                        session.screen())
+        self.assertTrue(session.cursor_line().endswith("C:\\> pin"),
+                        session.cursor_line())
+        session.type("\x15exit\r")
+        self.assertTrue(session.wait_screen("Select device"))
+        # Back at the menu the PuTTY background is restored, and a
+        # resize there does not bring the black back.
+        self.assertTrue(session.wait_background("grey"),
+                        session.screen())
+        session.resize(40, 120)
+        time.sleep(0.3)
+        self.assertTrue(session.all_background("grey"),
+                        session.screen())
+
     def test_transcript_log_without_password(self):
         session = self.open_session()
         session.select(1)

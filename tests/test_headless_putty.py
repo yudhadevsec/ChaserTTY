@@ -20,14 +20,78 @@ import chasertty_bridge as bridge  # noqa: E402
 
 
 class Terminal:
-    """Small VT emulator: grid, scrollback, cursor, ESC[K/D/C/2J/H."""
+    """Small VT emulator: grid, scrollback, cursor, ESC[K/D/C/2J/H.
+
+    Backgrounds are modelled the way PuTTY behaves: a cell written
+    or erased under SGR 40 is black, a default cell takes the
+    palette default background (index 258, grey in the test config)
+    and recolors when OSC 4 changes that palette entry, and cells
+    exposed by a resize start as default cells. OSC 11 only counts
+    in rgb: form, the #rrggbb form did not work in real PuTTY.
+    """
 
     def __init__(self, rows=24, cols=80):
         self.rows, self.cols = rows, cols
         self.grid = [[" "] * cols for _ in range(rows)]
+        self.bg = [["default"] * cols for _ in range(rows)]
+        self.palette = {}  # OSC 4 overrides, 258 is default bg
+        self.cur_bg = None  # SGR background, None means default
         self.scrollback = []
         self.r = self.c = 0
         self._esc = ""
+
+    def effective_bg(self, row, col):
+        cell = self.bg[row][col]
+        if cell == "default":
+            return self.palette.get(258, "grey")
+        return cell
+
+    def all_background(self, color):
+        return all(self.effective_bg(r, c) == color
+                   for r in range(self.rows)
+                   for c in range(self.cols))
+
+    def resize(self, rows, cols):
+        """Grow or shrink like maximizing a PuTTY window."""
+        for r in range(min(rows, self.rows)):
+            if cols > self.cols:
+                self.grid[r] += [" "] * (cols - self.cols)
+                self.bg[r] += ["default"] * (cols - self.cols)
+            else:
+                self.grid[r] = self.grid[r][:cols]
+                self.bg[r] = self.bg[r][:cols]
+        while len(self.grid) < rows:
+            self.grid.append([" "] * cols)
+            self.bg.append(["default"] * cols)
+        self.grid = self.grid[:rows]
+        self.bg = self.bg[:rows]
+        self.rows, self.cols = rows, cols
+        self.r = min(self.r, rows - 1)
+        self.c = min(self.c, cols - 1)
+
+    def _osc(self, seq):
+        body = seq[2:-1]  # between ESC ] and BEL
+        parts = body.split(";")
+        if parts[0] == "4" and len(parts) >= 3 \
+                and parts[2].startswith("rgb:"):
+            channels = parts[2][4:].split("/")
+            color = "black" if all(
+                int(ch or "0", 16) == 0 for ch in channels) \
+                else parts[2]
+            self.palette[int(parts[1])] = color
+        elif parts[0] == "104":
+            if len(parts) >= 2 and parts[1].isdigit():
+                self.palette.pop(int(parts[1]), None)
+            else:
+                self.palette.clear()
+        elif parts[0] == "11" and len(parts) >= 2 \
+                and parts[1].startswith("rgb:"):
+            channels = parts[1][4:].split("/")
+            self.palette[258] = "black" if all(
+                int(ch or "0", 16) == 0 for ch in channels) \
+                else parts[1]
+        elif parts[0] == "111":
+            self.palette.pop(258, None)
 
     def feed(self, text):
         for char in text:
@@ -36,6 +100,7 @@ class Terminal:
                 if self._esc.startswith("\x1b]"):
                     # OSC sequence, ends at BEL.
                     if char == "\x07":
+                        self._osc(self._esc)
                         self._esc = ""
                     continue
                 if char.isalpha() or char == "~":
@@ -59,13 +124,16 @@ class Terminal:
                     self.c = 0
                     self._newline()
                 self.grid[self.r][self.c] = char
+                self.bg[self.r][self.c] = self.cur_bg or "default"
                 self.c += 1
 
     def _newline(self):
         if self.r == self.rows - 1:
             self.scrollback.append("".join(self.grid[0]).rstrip())
             self.grid.pop(0)
+            self.bg.pop(0)
             self.grid.append([" "] * self.cols)
+            self.bg.append([self.cur_bg or "default"] * self.cols)
         else:
             self.r += 1
         self.c = 0
@@ -77,16 +145,36 @@ class Terminal:
         final = body[-1]
         params = body[1:-1]
         count = int(params) if params.isdigit() else 1
+        erase_bg = self.cur_bg or "default"
         if final == "K":
             for col in range(self.c, self.cols):
                 self.grid[self.r][col] = " "
+                self.bg[self.r][col] = erase_bg
         elif final == "D":
             self.c = max(0, self.c - count)
         elif final == "C":
             self.c = min(self.cols - 1, self.c + count)
-        elif final == "J":
+        elif final == "J" and params == "2":
             self.grid = [[" "] * self.cols for _ in range(self.rows)]
+            self.bg = [[erase_bg] * self.cols
+                       for _ in range(self.rows)]
             self.r = self.c = 0
+        elif final == "J":
+            # Erase below the cursor, prompt text before it stays.
+            for col in range(self.c, self.cols):
+                self.grid[self.r][col] = " "
+                self.bg[self.r][col] = erase_bg
+            for row in range(self.r + 1, self.rows):
+                self.grid[row] = [" "] * self.cols
+                self.bg[row] = [erase_bg] * self.cols
+        elif final == "m":
+            for param in params.split(";"):
+                if param in ("", "0"):
+                    self.cur_bg = None
+                elif param == "40":
+                    self.cur_bg = "black"
+                elif param == "49":
+                    self.cur_bg = None
         elif final == "H":
             self.r = self.c = 0
 
@@ -609,6 +697,22 @@ class PuttySession:
     def cursor_line(self):
         with self._lock:
             return self.term.cursor_line()
+
+    def resize(self, rows, cols):
+        with self._lock:
+            self.term.resize(rows, cols)
+
+    def all_background(self, color):
+        with self._lock:
+            return self.term.all_background(color)
+
+    def wait_background(self, color, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.all_background(color):
+                return True
+            time.sleep(0.02)
+        return False
 
     def close(self):
         self.sock.close()

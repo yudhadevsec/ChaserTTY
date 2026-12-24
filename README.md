@@ -116,8 +116,10 @@ PC and laptop command prompts are listed too. They open with a black
 background and light grey text, prompt `C:\>`, and run the simulated
 PC commands. `ipconfig` and `ping` are proven live; other PC
 commands depend on the simulated PC. This is the
-Packet Tracer PC, never your Windows CMD. Colors reset when you
-return to the menu. `exit` or Ctrl+] leaves the PC.
+Packet Tracer PC, never your Windows CMD. The black background
+covers the whole window and adapts when you resize or maximize it.
+Colors reset when you return to the menu. `exit` or Ctrl+] leaves
+the PC.
 
 Every device session writes a transcript to `logs/` relative to
 the working folder the bridge was started from, one file per

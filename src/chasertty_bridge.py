@@ -75,6 +75,27 @@ PC_PROMPT_RE = re.compile(r"^[A-Za-z]:\\[^>]*>$")
 DEVICE_PORT_BASE = 2331  # topology index 0 -> port 2331, and so on
 DEVICE_PORT_COUNT = 20  # direct ports cover topology indexes 0-19
 
+# PC command prompt CMD look, resize-proof. SGR 40 plus clear only
+# paints the cells that exist at that moment: open PuTTY small, enter
+# a PC, then maximize, and the newly exposed area kept PuTTY's own
+# grey background, a black box in a grey window (real test
+# 2026-12-24). OSC 11 in #rrggbb form did not fix it in PuTTY.
+# PuTTY's palette index 258 is its default background and 259 its
+# default bold background, so OSC 4 on those makes every default
+# cell, including area exposed by a later resize, black. OSC 11 in
+# rgb: form covers terminals that use dynamic colors instead.
+# Re-asserted when the PC prompt returns and periodically while the
+# PC session sits idle, so a resize adapts on its own. Raw TCP gives
+# no window size or resize event, so the palette is the mechanism
+# and the re-assert is the fallback for terminals that reset it.
+PC_BG_ON = ("\x1b]4;258;rgb:0000/0000/0000\x07"
+            "\x1b]4;259;rgb:0000/0000/0000\x07"
+            "\x1b]11;rgb:0000/0000/0000\x07"
+            "\x1b[40m\x1b[37m")
+PC_BG_OFF = ("\x1b]104;258\x07\x1b]104;259\x07"
+             "\x1b]111\x07\x1b[0m")
+PC_BG_REASSERT_INTERVAL = 2.0  # seconds, idle PC session only
+
 
 def device_port(index, count=DEVICE_PORT_COUNT):
     """Direct PuTTY port for a topology index, or None past the cap."""
@@ -1134,6 +1155,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
     menu_input = ""
     menu_buffer = bytearray()  # typed while the menu reconnects
     next_menu_refresh = 0.0
+    next_pc_bg_reassert = 0.0
     password_hint_shown = False
     histories = {}
     saved_states = {}  # device name -> prompt state left via Ctrl+]
@@ -1183,6 +1205,18 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                 cleaned += "\x1b[D" * (len(editor.line) - editor.pos)
         try:
             send_client(cleaned.replace("\r\n", "\n").replace("\n", "\r\n"))
+            if selected_pc and not out_filter.busy \
+                    and not out_filter.pager_active \
+                    and not out_filter.waiting_input \
+                    and editor.prompt \
+                    and cleaned.rstrip("\r\n ").endswith(editor.prompt) \
+                    and not editor.line:
+                # PC prompt is back and nothing is typed yet: the
+                # safe moment to re-assert the black background and
+                # erase below the cursor, so area exposed by a
+                # resize during the command turns black too. The
+                # prompt text sits before the cursor and survives.
+                send_client(PC_BG_ON + "\x1b[J")
             if menu_mode and out_filter.waiting_password \
                     and not password_hint_shown:
                 # Once per device visit. Exit typed here is a wrong
@@ -1509,13 +1543,10 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
             editor.secret = out_filter.waiting_password
             editor.record_history = False
         if selected_pc:
-            # CMD look: black background, light grey text. SGR 40
-            # alone only paints cells that get written, leaving the
-            # rest of the PuTTY window its own grey, so also set
-            # the window background itself with OSC 11 and clear.
-            # Reset both on the way back to the menu.
-            safe_send("\x1b]11;#000000\x07\x1b[40m\x1b[37m"
-                      "\x1b[2J\x1b[H")
+            # CMD look: black background, light grey text, full
+            # window even after a resize. See PC_BG_ON. Reset on
+            # the way back to the menu.
+            safe_send(PC_BG_ON + "\x1b[2J\x1b[H")
         safe_send(f"ChaserTTY {__version__} {verb} {name} "
                   "(Packet Tracer IPC)\r\n")
         if menu_mode and not selected_pc:
@@ -1550,7 +1581,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         if selected_pc:
             # Restore PuTTY window background and colors, clear so
             # no black box is left behind the menu.
-            safe_send("\x1b]111\x07\x1b[0m\x1b[2J\x1b[H")
+            safe_send(PC_BG_OFF + "\x1b[2J\x1b[H")
         if selected_name:
             registry.release(selected_name, session_id)
         selected_pc = False
@@ -1901,6 +1932,22 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                                   "for Packet Tracer")
                 return
             try:
+                if selected_pc and line is not None \
+                        and not out_filter.busy \
+                        and not out_filter.pager_active \
+                        and not out_filter.waiting_input \
+                        and not editor.line \
+                        and time.monotonic() >= next_pc_bg_reassert:
+                    # Idle at the PC prompt. Raw TCP never reports a
+                    # resize, so re-assert the black background on a
+                    # timer: maximize the window and the new area
+                    # turns black within the interval, no keypress
+                    # needed. Erase below the cursor only, the
+                    # prompt and output above stay untouched, and a
+                    # typed line is never erased (guard above).
+                    next_pc_bg_reassert = time.monotonic() \
+                        + PC_BG_REASSERT_INTERVAL
+                    safe_send(PC_BG_ON + "\x1b[J")
                 if menu_mode and pt is not None and line is None \
                         and time.monotonic() >= next_menu_refresh:
                     # Dynamic discovery while the menu is open. Only

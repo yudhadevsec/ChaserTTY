@@ -16,7 +16,9 @@ you type, like a real console.
 - PC and laptop command prompts: black background, light grey text,
   `C:\>` prompt, simulated PC commands (`ipconfig` and `ping`
   proven live). Never
-  your Windows CMD. Colors reset at the menu, `exit` leaves the PC.
+  your Windows CMD. The black background covers the whole window
+  and adapts on resize or maximize. Colors reset at the menu,
+  `exit` leaves the PC.
 - Transcript logs in `logs/` relative to the working folder, one
   file per device per day, timestamped. Password prompt input
   never echoes, never enters history, and never reaches the log.
