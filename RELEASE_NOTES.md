@@ -26,23 +26,34 @@ commands, clean --More-- pager, arrow-key history, Tab completion and
 ? help from Packet Tracer itself, line editing, exit logout with Press
 RETURN, and fatal errors that stay on screen until Enter.
 
+Fixes from real switch testing: the switch pager marker chunk ends
+with CRLF instead of a trailing space, which the bridge missed, so
+input at --More-- leaked back as invalid commands. The pager now
+owns the keyboard on both shapes, junk typed while paging or while
+output runs is ignored, Ctrl+C quits the pager clean, and
+Ctrl+Shift+6 then x aborts a domain lookup.
+
 ## Tested
 
-- 66 tests pass without Packet Tracer. The headless PuTTY harness now
+- 71 tests pass without Packet Tracer. The headless PuTTY harness now
   runs a fake topology with a power device, Router0, and Switch0:
   the menu lists only CLI devices, an invalid choice shows the menu
   again, Switch0 paging leaves no --More-- behind, Tab, ? help, and
   arrow history work on the switch, Ctrl+] switches devices with
-  history kept per device, and exit twice returns to the menu. All
-  v0.1.3 scenarios still pass.
+  history kept per device, and exit twice returns to the menu. The
+  switch harness now uses the CRLF marker chunk from the real lab:
+  junk typed at --More-- does not leak, Ctrl+C quits paging clean,
+  and Ctrl+Shift+6 then x aborts a domain lookup. All v0.1.3
+  scenarios still pass.
 - Device listing was probed live on Packet Tracer 9.0.1: device count,
   name, and model read over IPC, Router0 prompt answered, the power
-  distribution device has no command line and is skipped.
+  distribution device has no command line and is skipped. The device
+  menu was tested by the user on Router0, Switch0, and Router1.
 
 ## Not tested yet
 
-- A real switch in Packet Tracer. Switch behavior is harness-tested
-  with a fake IOS so far.
+- The pager and domain lookup fixes above in a real PuTTY window on
+  the switch. They are harness-tested so far.
 - PC command prompts. They need a different path and are planned for
   a later release.
 - Other Packet Tracer versions, and multiple simultaneous PuTTY

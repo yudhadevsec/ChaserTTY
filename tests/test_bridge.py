@@ -126,6 +126,11 @@ class LineEditorTest(unittest.TestCase):
         editor = self.editor()
         self.assertEqual(editor.feed(b"\x1a"), [("ctrl_z", "")])
 
+    def test_ctrl_shift_6_action(self):
+        editor = self.editor()
+        self.assertEqual(editor.feed(b"\x1e"), [("ctrl_shift_6", "")])
+        self.assertEqual(editor.line, "")
+
     def test_backspace_edits_line(self):
         editor = self.editor()
         items = editor.feed(b"show clok\x7fk\n")
@@ -315,6 +320,34 @@ class PagerCleanupExtraTest(unittest.TestCase):
         f = bridge.OutputFilter()
         self.assertEqual(f.feed("type --More-- to continue\n"),
                          "type --More-- to continue\n")
+
+    def test_switch_marker_crlf_activates_pager(self):
+        # Switch chunk shape: marker ends with CRLF, not a space.
+        # Missing it left the pager inactive in the bridge while the
+        # device waited, and input leaked back as invalid commands.
+        for chunk in ("page one\n --More--\r\n", "page one\n --More--\n",
+                      "page one\n --More--  ", "page one\n --More--\r",
+                      "page one\n--More-- \r\n"):
+            f = bridge.OutputFilter()
+            shown = f.feed(chunk)
+            self.assertTrue(f.pager_active, repr(chunk))
+            self.assertTrue(shown.endswith("--More-- "), repr(shown))
+            # Next page wipes the marker line, pager waits again only
+            # if a new marker trails.
+            shown = f.feed("\n")
+            self.assertEqual(shown, "")
+            shown = f.feed("page two\nSwitch#")
+            self.assertTrue(shown.startswith("\r\x1b[K"), repr(shown))
+            self.assertFalse(f.pager_active)
+
+    def test_pager_key_sent_releases_keyboard(self):
+        f = bridge.OutputFilter()
+        f.feed("page one\n --More--\r\n")
+        self.assertTrue(f.pager_active)
+        f.pager_key_sent()  # Ctrl+C quit the pager
+        self.assertFalse(f.pager_active)
+        # Prompt chunk still wipes the marker line.
+        self.assertEqual(f.feed("\nSwitch#"), "\r\x1b[KSwitch#")
 
     def test_real_pager_chunks_leave_no_marker(self):
         # Chunk sequence captured live from Packet Tracer 9.0.1:

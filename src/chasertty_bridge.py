@@ -89,7 +89,8 @@ class OutputFilter:
         self._last_prompt = "" # last prompt emitted at the end of output
         self._awaiting = False # a command was sent since the last prompt
         self._pager_pending = ""  # partial --More-- marker split over chunks
-        self._more_shown = False  # pager marker is on screen, waiting
+        self._more_shown = False  # pager marker is on screen, needs wipe
+        self._pager_waiting = False  # device pager owns the keyboard
         self.prompt = ""       # current device prompt, e.g. Router#
         self.waiting_input = False  # device asked a question, e.g. Password:
         self.waiting_return = False  # logged out, Press RETURN to start
@@ -126,7 +127,19 @@ class OutputFilter:
 
     @property
     def pager_active(self):
-        return self._more_shown
+        return self._pager_waiting
+
+    def pager_key_sent(self):
+        """A pager key (Space, Enter, q, Ctrl+C) went to the device.
+
+        The keyboard is no longer the pager's until the next marker
+        chunk arrives. Without this, keys typed while the next page
+        streams in are forwarded into the device line, and keys typed
+        after Ctrl+C quit the pager leak the same way. The marker
+        itself stays marked shown so its line is still wiped when the
+        next content arrives.
+        """
+        self._pager_waiting = False
 
     @property
     def busy(self):
@@ -166,6 +179,7 @@ class OutputFilter:
             return ""
         # Erase sequence some consoles send after the marker: backspaces
         # and spaces that wipe it, then a carriage return.
+        had_erase = "--More--" in text and "\x08" in text
         text = re.sub(r"(^|[\r\n]) ?--More--(?:\x08+[ ]*)+\r?", r"\1", text)
         text = re.sub(r"(^|[\r\n]) ?--More--[ \t]+(?=\S)", r"\1", text)
         text = re.sub(r"(^|[\r\n]) ?--More--[ \t]*\r?\n(?=\S)", r"\1", text)
@@ -173,13 +187,37 @@ class OutputFilter:
         text = self._dedupe_prompt(text)
         if self._more_shown:
             if not text.strip():
+                if had_erase:
+                    # The device erased its own marker and nothing
+                    # else arrived. Wipe the marker line we showed.
+                    self._more_shown = False
+                    self._pager_waiting = False
+                    return "\r\x1b[K"
                 # Lone newline after Space. Swallow it and keep the
                 # marker shown until the page content arrives.
                 return ""
             # Wipe the marker line, then print the next page on it.
             text = "\r\x1b[K" + text.lstrip("\r\n")
             self._more_shown = False
-        self._more_shown = bool(re.search(r"(?:^|[\r\n]) ?--More-- ?$", text))
+            self._pager_waiting = False
+        # Trailing marker: the device pager is waiting for a key.
+        # Chunk shape differs per device. The router sends
+        # " --More-- ", a switch can send " --More--\r\n" or extra
+        # trailing spaces. All of them count, and the marker is
+        # normalized to end the line so the wipe above erases it
+        # instead of a blank line below it. Missing this left the
+        # pager inactive in the bridge while the device waited, so
+        # Space, Enter, and Ctrl+C were typed into the line editor
+        # and queued output leaked back as invalid commands.
+        match = re.search(r"(?:^|[\r\n]) ?--More--[ \t]*\r?\n?$", text)
+        if match:
+            start = text.rfind("--More--", match.start())
+            lead = " " if start > 0 and text[start - 1] == " " else ""
+            text = text[:start - len(lead)] + lead + "--More-- "
+            self._more_shown = True
+            self._pager_waiting = True
+        else:
+            self._pager_waiting = False
         tail = text.rstrip("\r\n").rsplit("\n", 1)[-1]
         self.waiting_input = bool(re.search(
             r"(?i)(password|username|confirm|\[yes/no\]|\[confirm\])"
@@ -249,7 +287,7 @@ class LineEditor:
 
     feed() returns ordered items: ("send", text) to write to PuTTY,
     ("command", text) on Enter, ("tab", ""), ("help", ""),
-    ("ctrl_c", "") and ("ctrl_z", "").
+    ("ctrl_c", ""), ("ctrl_z", "") and ("ctrl_shift_6", "").
     """
 
     def __init__(self):
@@ -341,6 +379,8 @@ class LineEditor:
                 self.pos = 0
                 self._hist_index = None
                 items.append(("ctrl_z", ""))
+            elif byte == 0x1E:  # Ctrl+Shift+6, IOS escape character
+                items.append(("ctrl_shift_6", ""))
             elif byte == 0x09:  # Tab
                 items.append(("tab", ""))
             elif byte in (0x08, 0x7F):  # Backspace
@@ -803,6 +843,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
     menu_input = ""
     menu_buffer = bytearray()  # typed while the menu reconnects
     histories = {}
+    escape_pending = False  # Ctrl+Shift+6 sent, next byte is escape char
     out_filter = OutputFilter()
     delay = reconnect_delay
     ever_connected = False
@@ -918,6 +959,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         safe_send(editor.redraw())
 
     def process_items(items):
+        nonlocal escape_pending
         for kind, value in items:
             if kind == "send":
                 safe_send(value)
@@ -949,13 +991,21 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                 if pt is not None and not out_filter.busy:
                     out_filter.expect_echo("")
                     enter_char(26)
+            elif kind == "ctrl_shift_6":
+                # IOS escape character, e.g. Ctrl+Shift+6 then x
+                # aborts a domain lookup. Forward it and the next
+                # byte straight to the device.
+                if pt is not None:
+                    enter_char(0x1E)
+                    escape_pending = True
 
     def show_menu():
         safe_send(format_menu(menu_devices))
 
     def open_selected(index, verb="connected to"):
         """Open device index on the current PT connection. True on success."""
-        nonlocal line, selected, selected_name
+        nonlocal line, selected, selected_name, escape_pending
+        escape_pending = False
         try:
             name, prompt, new_line = _open_device(pt, index)
         except Exception as exc:  # noqa: BLE001
@@ -982,6 +1032,8 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
 
     def back_to_menu():
         nonlocal pt, line, selected, selected_name, menu_input
+        nonlocal escape_pending
+        escape_pending = False
         if selected_name:
             histories[selected_name] = editor.history
         pending.clear()
@@ -1027,11 +1079,20 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                 safe_send(chr(byte))
 
     def process_input(data):
+        nonlocal escape_pending
         if line is None:
             if pt is not None:
                 process_menu_input(data)
             else:
                 menu_buffer.extend(data)
+            return
+        if escape_pending:
+            # Byte after Ctrl+Shift+6, usually x. It belongs to the
+            # device, not the line editor.
+            enter_char(data[0])
+            escape_pending = False
+            if len(data) > 1:
+                process_input(data[1:])
             return
         if menu_mode and b"\x1d" in data and not out_filter.pager_active:
             back_to_menu()
@@ -1039,14 +1100,59 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         if pt is not None and out_filter.pager_active:
             # The pager owns the keyboard: Space pages, Enter shows one
             # more line, q quits, Ctrl+C interrupts. Rest is ignored,
-            # like a real IOS pager.
+            # like a real IOS pager. Ignored input must not reach the
+            # line editor: queued there, it ran as commands once the
+            # prompt returned and output leaked back as invalid input.
             for byte in data:
-                if byte in (32, 13, 113, 3):
+                if escape_pending:
+                    enter_char(byte)
+                    escape_pending = False
+                elif byte == 0x1E:  # Ctrl+Shift+6
+                    enter_char(byte)
+                    escape_pending = True
+                elif byte in (32, 13, 113, 3):
                     out_filter.expect_echo("")
                     enter_char(byte)
+                    out_filter.pager_key_sent()
+                    if byte == 3:
+                        pending.clear()
+                        safe_send("^C")
                 elif byte == 10:
                     out_filter.expect_echo("")
                     enter_char(13)
+                    out_filter.pager_key_sent()
+            return
+        if pt is not None and out_filter.busy \
+                and not out_filter.waiting_input \
+                and not out_filter.waiting_return:
+            # A command is running and no prompt is back yet: output
+            # streaming, a pager page on its way, or a domain lookup
+            # translating. Only interrupt keys reach the device.
+            # Everything else is ignored instead of being edited and
+            # queued, which is how typed input used to leak back as
+            # commands after the prompt returned.
+            for byte in data:
+                if escape_pending:
+                    enter_char(byte)
+                    escape_pending = False
+                elif byte == 0x1E:  # Ctrl+Shift+6, then x aborts lookup
+                    enter_char(byte)
+                    escape_pending = True
+                elif byte == 3:  # Ctrl+C interrupts the running command
+                    pending.clear()
+                    out_filter.expect_echo("")
+                    enter_char(3)
+                    safe_send("^C")
+            return
+        if b"\x1e" in data:
+            head, _, tail = data.partition(b"\x1e")
+            if head:
+                process_items(editor.feed(head))
+            if pt is not None:
+                enter_char(0x1E)
+                escape_pending = True
+            if tail:
+                process_input(tail)
             return
         process_items(editor.feed(data))
 

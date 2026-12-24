@@ -147,9 +147,11 @@ class FakeIOS:
             {"name": "Power Distribution Device0",
              "model": "Power Distribution Device", "cli": False},
             {"name": "Router0", "model": "2911", "cli": True,
-             "mode": "user", "line_text": "", "pager_page": 0},
+             "mode": "user", "line_text": "", "pager_page": 0,
+             "marker_style": "space"},
             {"name": "Switch0", "model": "2960", "cli": True,
-             "mode": "user", "line_text": "", "pager_page": 0},
+             "mode": "user", "line_text": "", "pager_page": 0,
+             "marker_style": "crlf"},
         ]
 
     def prompt_of(self, dev):
@@ -205,7 +207,7 @@ class FakeIOS:
         conn.sendall(bridge.encode_frame(
             [103, 0, 0, 0, "outputWritten", 0, text]))
 
-    def _marker(self, conn):
+    def _marker(self, conn, dev=None):
         if self.marker_split == "early":
             self._output(conn, " --")
             time.sleep(0.02)
@@ -214,6 +216,12 @@ class FakeIOS:
             self._output(conn, " --More-")
             time.sleep(0.02)
             self._output(conn, "- ")
+        elif dev is not None and dev.get("marker_style") == "crlf":
+            # Switch chunk shape from the real lab report: the marker
+            # chunk ends with CRLF, not a trailing space. The bridge
+            # used to miss it, so the pager never owned the keyboard
+            # and input leaked back as invalid commands.
+            self._output(conn, " --More--\r\n")
         else:
             self._output(conn, " --More-- ")
 
@@ -224,8 +232,24 @@ class FakeIOS:
             return  # logged out: commands do nothing, RETURN wakes it
         if cmd == "show version":
             dev["pager_page"] = 1
+            dev["pager_kind"] = "version"
             self._output(conn, f"{command}\n{VERSION_PAGE_1}\n")
-            self._marker(conn)
+            self._marker(conn, dev)
+        elif cmd == "show interfaces":
+            dev["pager_page"] = 1
+            dev["pager_kind"] = "interfaces"
+            self._output(conn, f"{command}\nFastEthernet0/1 is down, "
+                               f"line protocol is down\n"
+                               f"  Hardware is Lance, address is "
+                               f"00d0.bc56.2801\n"
+                               f"  MTU 1500 bytes, BW 100000 Kbit\n")
+            self._marker(conn, dev)
+        elif cmd == "foobar":
+            # Unknown word at EXEC: IOS tries a domain lookup and
+            # waits. Ctrl+Shift+6 then x aborts it, Ctrl+C too.
+            dev["translating"] = True
+            self._output(conn, f"{command}\nTranslating \"foobar\"..."
+                               f"domain server (255.255.255.255)")
         elif cmd == "enable":
             dev["mode"] = "priv"
             self._output(conn, f"{command}\n{self.prompt_of(dev)}")
@@ -261,17 +285,43 @@ class FakeIOS:
                 dev["mode"] = "user"
                 self._output(conn, f"\n{self.prompt_of(dev)}")
             return
+        if dev.get("translating"):
+            if byte == 0x1E:  # Ctrl+Shift+6 arms the escape character
+                dev["escape"] = True
+            elif dev.get("escape"):
+                dev["escape"] = False
+                if byte == ord("x"):
+                    dev["translating"] = False
+                    self._output(conn, f"\n% Name lookup aborted\n"
+                                       f"{self.prompt_of(dev)}")
+            elif byte == 3:  # Ctrl+C aborts the lookup too
+                dev["translating"] = False
+                self._output(conn, f"\n{self.prompt_of(dev)}")
+            return
         if dev["pager_page"]:
             if byte == 32:  # Space: lone newline chunk, then next page
                 self._output(conn, "\n")
                 if dev["pager_page"] == 1:
                     dev["pager_page"] = 2
-                    self._output(conn, f"{VERSION_PAGE_2}\n")
-                    self._marker(conn)
+                    if dev.get("pager_kind") == "interfaces":
+                        self._output(conn, "FastEthernet0/2 is down, "
+                                           "line protocol is down\n"
+                                           "  Hardware is Lance, "
+                                           "address is 00d0.bc56.2802\n")
+                    else:
+                        self._output(conn, f"{VERSION_PAGE_2}\n")
+                    self._marker(conn, dev)
                 else:
                     dev["pager_page"] = 0
-                    self._output(conn, f"Configuration register is 0x2102\n"
-                                       f"{self.prompt_of(dev)}")
+                    if dev.get("pager_kind") == "interfaces":
+                        self._output(conn, "Vlan1 is up, line protocol "
+                                           f"is up\n{self.prompt_of(dev)}")
+                    else:
+                        self._output(conn, f"Configuration register is "
+                                           f"0x2102\n{self.prompt_of(dev)}")
+            elif byte in (13, 10):  # Enter: one more line, marker again
+                self._output(conn, "\nOne more line\n")
+                self._marker(conn, dev)
             elif byte in (113, 3):  # q or Ctrl+C quits the pager
                 dev["pager_page"] = 0
                 self._output(conn, f"\n{self.prompt_of(dev)}")
@@ -640,6 +690,67 @@ class DeviceMenuTest(unittest.TestCase):
         self.assertEqual(self.putty.cursor_line(), "Switch#")
         self.putty.type(b"\x1b[A")
         self.assertTrue(self.putty.wait_cursor("Switch#show version"), "\n" + self.putty.screen())
+
+    def test_switch_interfaces_pager_crlf_no_input_leak(self):
+        # Real lab bug: switch marker chunk ends with CRLF. The pager
+        # must still own the keyboard, junk typed at --More-- must not
+        # leak back as commands, and Ctrl+C must stop paging clean.
+        self.putty.select(2)
+        self.assertTrue(self.putty.wait_screen("connected to Switch0"))
+        self.assertTrue(self.putty.wait_cursor("Switch>"),
+                        "\n" + self.putty.screen())
+        self.putty.type("enable\r")
+        self.assertTrue(self.putty.wait_cursor("Switch#"),
+                        "\n" + self.putty.screen())
+        self.putty.type("show interfaces\r")
+        self.assertTrue(self.putty.wait_screen("--More--"))
+        self.putty.settle()
+        # Junk at the pager: letters ignored, Enter shows one line.
+        self.putty.type("xyz\r")
+        self.assertTrue(self.putty.wait_screen("One more line"))
+        self.putty.settle()
+        self.putty.type(" ")
+        self.assertTrue(self.putty.wait_screen("FastEthernet0/2"))
+        self.assertTrue(self.putty.wait_screen("--More--"))
+        self.putty.settle()
+        # Ctrl+C quits the pager and lands on a clean prompt.
+        self.putty.type(b"\x03")
+        self.assertTrue(self.putty.wait_cursor("Switch#"),
+                        "\n" + self.putty.screen())
+        self.putty.settle()
+        text = self.putty.full_text()
+        self.assertNotIn("--More--", text, "\n" + text)
+        self.assertNotIn("Invalid input", text, "\n" + text)
+        self.assertNotIn("Translating", text, "\n" + text)
+        self.assertNotIn("xyz", self.fake.commands)
+        # Next command runs normally, nothing queued leaked ahead.
+        self.putty.type("show clock\r")
+        self.assertTrue(self.putty.wait_screen("*05:44:00"))
+        self.assertEqual(self.fake.commands[-1], "show clock")
+
+    def test_ctrl_shift_6_aborts_domain_lookup(self):
+        self.putty.select(2)
+        self.assertTrue(self.putty.wait_screen("connected to Switch0"))
+        self.assertTrue(self.putty.wait_cursor("Switch>"),
+                        "\n" + self.putty.screen())
+        self.putty.type("foobar\r")
+        self.assertTrue(self.putty.wait_screen("Translating"))
+        self.putty.settle()
+        # Ctrl+Shift+6 and x in separate packets.
+        self.putty.type(b"\x1e")
+        self.putty.settle(0.2)
+        self.putty.type("x")
+        self.assertTrue(self.putty.wait_screen("Name lookup aborted"))
+        self.assertTrue(self.putty.wait_cursor("Switch>"),
+                        "\n" + self.putty.screen())
+        # Same packet this time.
+        self.putty.type("foobar\r")
+        self.assertTrue(self.putty.wait_count("Translating", 2))
+        self.putty.settle()
+        self.putty.type(b"\x1ex")
+        self.assertTrue(self.putty.wait_count("Name lookup aborted", 2))
+        self.assertTrue(self.putty.wait_cursor("Switch>"),
+                        "\n" + self.putty.screen())
 
     def test_ctrl_bracket_switches_device(self):
         self.putty.select(1)

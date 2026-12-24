@@ -101,8 +101,11 @@ The CLI behaves like a real console:
 - Left, right, Home, End, Backspace and Delete edit the line.
   Ctrl+A, Ctrl+E, Ctrl+U, Ctrl+K and Ctrl+W work as in IOS.
 - Ctrl+C interrupts, Ctrl+Z leaves configuration mode.
+  Ctrl+Shift+6 then x aborts a domain lookup, as in IOS.
 - The `--More--` pager takes Space for the next page, Enter for one more
-  line, and q to quit. The marker is erased when the next page prints.
+  line, and q or Ctrl+C to quit. The marker is erased when the next
+  page prints. Keys typed while output is running are ignored, except
+  Ctrl+C and Ctrl+Shift+6.
 
 ## Limitations
 
@@ -116,10 +119,9 @@ This is an MVP. Known limits:
   in Packet Tracer.
 - The bridge listens on `127.0.0.1` only, but any local program can connect
   without a password. Use it on your own machine.
-- Tested on Packet Tracer 9.0.1 on Windows with a router. Device listing
-  was probed live on that topology. Switch behavior is covered by the
-  headless harness with a fake IOS, not yet on a real switch. PC command
-  prompts and other Packet Tracer versions are not verified yet.
+- Tested on Packet Tracer 9.0.1 on Windows with routers and a switch.
+  PC command prompts and other Packet Tracer versions are not verified
+  yet.
 
 ## Development
 
