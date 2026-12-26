@@ -1,56 +1,111 @@
-# ChaserTTY v0.3.0
+# ChaserTTY v0.3.1
 
-Console server release. Set PuTTY local echo to Force off and local
-line editing to Force off before you connect. The bridge echoes what
-you type, like a real console.
+Physical console cable release. Set PuTTY local echo to Force off
+and local line editing to Force off before you connect. The bridge
+echoes what you type, like a real console.
 
 ## New
 
-- Multi session: one PuTTY window per device, all at the same time.
-  Menu on port 2323, plus one device port per topology index
-  (2331 + topology index, indexes 0-19), shown in the menu. Save a PuTTY session per
-  device with its name and port.
-- Device lock and status: the menu shows free or in use. A second
-  window cannot take over a device that is in use. Ctrl+],
-  reconnect, and queued commands work per window.
-- PC and laptop command prompts: black background, light grey text,
-  `C:\>` prompt, simulated PC commands (`ipconfig` and `ping`
-  proven live). Never
-  your Windows CMD. The black background covers the whole window
-  and repaints right away after a resize or maximize. The text
-  grid follows your PuTTY Window setting.
-  Colors reset at the menu, `exit` leaves the PC.
-- Transcript logs in `logs/` relative to the working folder, one
-  file per device per day, timestamped. Password prompt input
-  never echoes, never enters history, and never reaches the log.
-  Secret values in sent lines are redacted; treat logs as
-  sensitive anyway.
-- `!send <config file>` sends a file line by line, waiting for the
-  prompt, and stops on an IOS error pattern (`% Invalid`,
-  `% Incomplete`, `% Ambiguous`, `%Error`). Ctrl+C stops it.
-- `!broadcast <command>` always asks first with the target list,
-  type `yes` to send to exactly that list. Free routers and
-  switches only, never PCs, never a device at a `Password:`
-  prompt. Sent and skipped are reported.
+- Physical workspace detection: in Physical mode, a router or
+  switch without a console cable from a PC shows
+  `needs console cable` in the menu, next to `free` and `in use`.
+  The check reads the workspace, the console port link, and
+  power over IPC (`appWindow.isPhysicalMode`, `getConsole`,
+  `getPort("Console")`, `getRemotePortName`, `getLink`,
+  `getPower`).
+- Default deny: configuration in Physical mode requires a
+  console cable. A session opens only on positive proof of a
+  console cable (the blue console cable, connection type 8108
+  or rollover 8102) from a PC RS232 port to the device Console
+  port, read over IPC with `getConnectionType`, `getPort1`,
+  and `getPort2`. Straight-through, crossover, and every other
+  cable type, a cable to Aux, FastEthernet, GigabitEthernet,
+  Serial, or another Console port, no cable, and unknown IPC
+  answers with no positive console proof are all marked
+  `needs console cable` and refused. Live .pka QA 2026-12-26
+  found the gap this closes: a green straight-through cable
+  from PC-A RS232 to R1 Console reported type 8100 with the
+  right endpoints and opened a session, because the old owner
+  probe proved a PC was at the far end, not which cable.
+- Console PC power: when the PC at the far end of the cable is
+  powered off, the cabled device shows `console PC off` and
+  picking it prints the power-on steps instead of opening a
+  session. A device with no cable keeps showing
+  `needs console cable`.
+- In-session console guard: during a Physical session the cable
+  is rechecked about once a second. Pulling it, moving it to
+  another port or device, or powering the console PC off closes
+  the session back to the menu with a clear message. Switching
+  to Logical mid-session never closes anything.
+- `--diagnose-console DEVICE` prints the raw IPC probe returns,
+  power, and far-end PC for one device and exits, for the case
+  where the cable is plugged in but the status still does not
+  change.
+- Picking a device that needs a console cable opens no session.
+  It prints the exact steps instead: connect a console cable from
+  a powered PC RS232 port to the device Console port in Physical
+  mode, press `r` to refresh, then pick it again once it shows
+  `free`. The same check guards the direct device ports.
+  Plugging the cable in updates the menu on its own.
+- Dialog guard: if a dialog question does not answer after you
+  reply, initial configuration or setup, router or switch, the
+  bridge prints the likely cause (console cable not connected in
+  Physical mode, or the device powered off) and the way out,
+  instead of hanging in silence. A Physical session that opens
+  with no prompt and then says nothing gets the same message. Setup answers are forwarded
+  unchanged, including questions ending in a plain colon, and a
+  setup that keeps answering is never cut.
+- `!broadcast` in Physical mode only targets devices with a
+  proven console cable that are powered on. Devices with no
+  cable, a wrong port, or no power are skipped and reported
+  with the reason, never claimed as sent.
 
-Everything from v0.2.1 stays: dynamic menu, exit twice, automatic
+In the Logical workspace there is normally no console cable and
+the CLI works over IPC, so nothing is blocked there. A fixed
+`--device-index` is never blocked either.
+
+Default deny limit: when IPC cannot prove a console cable in
+Physical mode, for any reason including a generic error shape,
+the device stays `needs console cable` until the cable type
+and endpoints prove themselves. Logical mode is unaffected.
+
+Everything from v0.3.0 stays: multi session console server, device
+ports, lock and status, PC command prompts, transcript logs,
+`!send`, `!broadcast`, dynamic menu, exit twice, automatic
 reconnect, clean --More-- pager, arrow history, Tab and ? from
-Packet Tracer, Ctrl+Shift+6 then x, password never echoed.
+Packet Tracer, password never echoed.
 
 ## Tested
 
-- PC0 command prompt proven live on Packet Tracer 9.0.1,
-  2026-12-24: `ipconfig` and `ping 127.0.0.1` answered from the
-  simulated PC over IPC.
-- Headless PuTTY scenarios: two windows on two devices at once,
-  lock refuses a second window, menu status, PC prompt and exit,
-  transcript without the password, config file stops on error,
-  broadcast cancel and confirm. All v0.2.1 scenarios still pass.
+- Headless PuTTY scenarios: Physical menu marks a device without
+  a console cable, picking it is refused with steps and no
+  session opens, plugging the cable updates the menu and the
+  device opens, broadcast skips it, a stuck initial dialog shows
+  the cause and exit, an answered dialog shows no guard, and a
+  Logical topology without a cable is not blocked.
+- Live QA on Packet Tracer 9.0.1 Physical, 2026-12-26, then
+  headless regression tests for every failure found: cable to
+  Aux or Ethernet ports, cable pulled or moved mid-session,
+  console PC powered off before and during a session, a green
+  straight-through cable to the Console port refused, switch
+  dialog not answering, and setup dialog answered yes, yes
+  through host name, enable secret, and enable password to the
+  EXEC prompt. A device left mid-dialog, for example at
+  "Enter enable secret:", stays listed in the menu so the
+  dialog can be finished through the menu. The console
+  cable check also resumes after a Logical detour mid-session,
+  so a cable removed there still closes the session back in
+  Physical mode.
+- Full test suite passes headless, 143 tests.
 
 ## Not tested yet
 
-- This release in a real PuTTY window. It waits for a user retest
-  before merge and publish.
+- Pulling a console cable from the Physical rack itself
+  mid-session. Pipeline QA on 2026-12-26 proved Logical and
+  Physical detection on a blank topology and on a .pka file,
+  including wrong port, console PC off, cable removal, and
+  mode flip with the menu open. Cable removal was done from
+  the Logical view, then detected back in Physical mode.
 - Other Packet Tracer versions.
 
 ## Quick start
@@ -61,7 +116,7 @@ Packet Tracer, Ctrl+Shift+6 then x, password never echoed.
    extensions/chasertty.pta under Extensions, IPC, Configure Apps.
 3. Open your topology, run start_chasertty.bat, connect PuTTY Raw
    127.0.0.1 port 2323 with local echo and line editing Force off,
-   pick a device by number. Open more PuTTY windows for more
-   devices, or use the device ports shown in the menu.
+   pick a device by number. In Physical mode, connect the console
+   cable first when the menu says `needs console cable`.
 
 See README.md for full steps.

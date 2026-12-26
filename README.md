@@ -102,10 +102,72 @@ file, and the old log stays under the old name. Duplicate names
 share one lock, history, and log; rename devices to keep them
 apart.
 
-Status in the menu is `free` or `in use`. One device takes one
-session: a second window is told the device is in use and cannot
-take it over. The lock is not a password. The bridge listens on
-`127.0.0.1` only, and any local program can still connect.
+Status in the menu is `free`, `in use`, `needs console cable`,
+or `console PC off`.
+One device takes one session: a second window is told the device
+is in use and cannot take it over. The lock is not a password.
+The bridge listens on `127.0.0.1` only, and any local program can
+still connect.
+
+In the Physical workspace, configuration requires a console
+cable, default deny. A router or switch session opens only on
+positive proof of a console cable (the blue console cable)
+from a PC RS232 port to the device Console port. Every other
+state shows `needs console cable` and picking it opens no
+session: straight-through, crossover, and every other cable
+type, a cable to Aux, FastEthernet, GigabitEthernet, Serial,
+or another Console port, no cable, and unknown IPC answers
+with no positive console proof. The bridge reads the workspace,
+the cable type, and both link endpoints over IPC
+(`appWindow.isPhysicalMode`, `getConsole`, `getPort("Console")`,
+`getLink`, `getConnectionType`, `getPort1`, `getPort2`,
+`getPower`). Live Packet Tracer 9.0.1 on 2026-12-26 proved why
+the cable type matters: a green straight-through cable from
+PC-A RS232 to R1 Console reported connection type 8100 with the
+right endpoints and still opened a session under an owner-only
+check, because the owner probe proves a PC is at the far end,
+not which cable it used. Only console cable types 8108 and
+rollover 8102 with Console and RS232 endpoints count now.
+When the PC at the far end is powered off, the cabled device
+shows `console PC off`; a device with no proven console cable
+keeps showing `needs console cable`. Picking a marked device
+prints the exact steps: connect a console cable from a powered
+PC RS232 port to the device Console port in Physical mode,
+press `r` to refresh, then pick it again once it shows `free`.
+Plugging the cable in updates the menu on its own.
+
+The check also runs during a Physical session, about once a
+second. Pulling the cable, swapping it for a straight-through
+or crossover cable, moving it to another port or device,
+or powering the console PC off closes the session back to the
+menu with a clear message, instead of letting the CLI keep
+answering over IPC. A cable that stops
+proving itself as a console cable closes the session too:
+default deny has no unknown grace in Physical mode. In the Logical
+workspace there is normally no console cable and the CLI works
+over IPC, so nothing is blocked or closed there, including when
+you switch from Physical to Logical mid-session.
+
+If a dialog question does not answer after you reply, initial
+configuration or setup, router or switch, the bridge says the
+likely cause and the way out instead of hanging in silence.
+The same guard covers a Physical session that opens with no
+prompt at all and then says nothing. It
+never cuts a setup that is still answering: every device output
+clears the guard, and answers are forwarded unchanged, including
+setup questions that end in a plain colon. If the cable is
+plugged in but the status still does not change, run
+`python src\chasertty_bridge.py --diagnose-console R1` (your
+device name) once with Packet Tracer open; it prints the raw IPC
+probe returns, power, and far-end PC, and starts no listener.
+
+Known IPC limit: when every console probe fails with a generic
+error shape the bridge does not recognise, it cannot tell a
+plugged cable from a missing one, so it lets the session open
+rather than block a working topology. The in-session guard
+still closes it on firm evidence. Run `--diagnose-console` in
+that state and the raw returns show exactly which probe shape
+your Packet Tracer build gives.
 
 Ctrl+] works per window and returns only that window to the menu.
 Reconnect and the queued commands are per session too: closing
@@ -144,7 +206,11 @@ Two bridge commands work inside a router or switch session:
 - `!broadcast show clock` asks first, listing the target devices.
   Type `yes` to send, anything else cancels. It only targets free
   routers and switches, never PCs, never a device waiting at a
-  `Password:` prompt, and reports sent and skipped per device.
+  `Password:` prompt, and reports sent and skipped per device
+  with the reason. In Physical mode a target must also have a
+  proven console cable and be powered on; a device with no
+  cable or no power is skipped and reported, never claimed as
+  sent.
   Broadcast always asks for confirmation; there is no toggle to
   turn that off. The target list is frozen when it asks, so only
   the devices named in the confirmation can receive it.
@@ -153,7 +219,8 @@ The menu checks the topology on its own. Add or remove a device in
 Packet Tracer while the menu is open and the list updates without
 restarting anything. Enter on an empty line, or `r`, refreshes at
 once. Fresh devices still at the initial configuration dialog are
-listed too. Inside a device nothing is disturbed; changes show when
+listed too, including a device left mid-dialog at a question
+such as "Enter enable secret:". Inside a device nothing is disturbed; changes show when
 you return to the menu.
 
 Press Ctrl+] inside a session to return to the device menu and pick
