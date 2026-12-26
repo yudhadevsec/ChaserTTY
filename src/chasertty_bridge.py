@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 PT_HOST, PT_PORT = "127.0.0.1", 39000
 ENC = "utf-8"
@@ -277,6 +277,13 @@ class OutputFilter:
         self.waiting_password = False  # question is a password, no echo
         self.waiting_return = False  # logged out, Press RETURN to start
         self.last_line = ""  # last output line, prompts can split chunks
+        # Initial configuration / setup dialog in progress. Setup
+        # questions end in a plain colon with no bracket default
+        # ("Enter enable secret:"), which the generic question
+        # shapes below miss, so the bridge stayed in the busy
+        # branch and swallowed every answer. Live QA 2026-12-26:
+        # yes, yes into setup stuck exactly there.
+        self.dialog_mode = False
 
     def expect_echo(self, command):
         self._echo = command.strip() or None
@@ -450,10 +457,19 @@ class OutputFilter:
             self.waiting_password
             or re.search(r"(?i)\busername\s*:\s*$", tail)
             or re.search(r"\[[^\]\n]+\][?:]?\s*$", tail)
-            or re.search(r"\?\s*$", tail)) \
+            or re.search(r"\?\s*$", tail)
+            or (self.dialog_mode
+                and re.search(r"[:?]\s*$", tail))) \
             and not self._more_shown \
             and not PROMPT_RE.match(tail.strip()) \
             and not PC_PROMPT_RE.match(tail.strip())
+        if self.waiting_input:
+            # The question is the current prompt, so redraws and
+            # the dialog guard see the real question, not the
+            # stale initial-dialog text.
+            self.prompt = tail.strip()
+        if PROMPT_RE.match(tail.strip()):
+            self.dialog_mode = False  # EXEC prompt: setup is over
         if not self.waiting_input:
             self.waiting_password = False
         if "Press RETURN to get started" in text \
@@ -991,7 +1007,11 @@ def is_cli_prompt(prompt):
     alone hid every freshly added device from the menu, proven live
     2026-12-24: Router4, Router5, and Router6 all answered that
     dialog prompt and were skipped. Password and username prompts
-    count too. A PC prompt such as C:\\> is not IOS and stays out.
+    count too. Mid-dialog questions such as "Enter enable secret: "
+    count as well: pipeline QA 2026-12-26 proved a router answering
+    yes then disconnecting vanished from the menu at that prompt,
+    so the dialog could never be finished through the menu. A PC
+    prompt such as C:\\> is not IOS and stays out.
     """
     text = (prompt or "").strip()
     if not text:
@@ -1003,7 +1023,443 @@ def is_cli_prompt(prompt):
         or re.search(r"(?i)\b(password|username)\s*:\s*$", text)
         or re.search(r"\[[^\]\n]+\][?:]?\s*$", text)
         or text.endswith("?")
+        or text.endswith(":")
         or "Press RETURN to get started" in text)
+
+
+def _ipc_bool(value):
+    return str(value).strip().lower() in ("true", "1", "yes")
+
+
+_NULL_MARKERS = ("", "0", "0.0", "null", "none", "false", "no",
+                 "{}", "[]", "()", "undefined", "nan")
+
+
+def _signal_present(value):
+    """True when an IPC return carries any evidence of a connection.
+
+    Live Packet Tracer 9.0.1 proved the assumed shapes wrong: with
+    the console cable visibly plugged in Physical mode, the remote
+    port name came back empty and the link return carried nothing
+    the old check recognised, so a connected router was blocked.
+    Accept every plausible shape instead: a boolean, a non-zero
+    number, a remote port name, an object type/uuid field list, or
+    a nested dict/list holding any of those. Only explicit null
+    markers count as no evidence.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, dict):
+        return any(_signal_present(item) for item in value.values())
+    if isinstance(value, (list, tuple, set)):
+        return any(_signal_present(item) for item in value)
+    if value is None:
+        return False
+    return str(value).strip().lower() not in _NULL_MARKERS
+
+
+def _link_present(fields):
+    return _signal_present(fields)
+
+
+def physical_mode(pt):
+    """True when Packet Tracer shows the Physical workspace.
+
+    AppWindow.isPhysicalMode is in the official IPC API reference.
+    Any failure means unknown (None). Default deny, Yudha rule
+    2026-12-26: a configuration session opens only on positive
+    proof, either a proven Logical workspace or a proven console
+    cable in Physical mode. Unknown workspace is not proof of
+    Logical, so callers treat None like Physical.
+    """
+    try:
+        return _ipc_bool(pt.call([("appWindow", []),
+                                  ("isPhysicalMode", [])])[-1])
+    except Exception:  # noqa: BLE001 - unknown workspace
+        return None
+
+
+def _console_probes(index):
+    """Independent IPC chains that can each prove a console cable.
+
+    Two routes to the console Port: CiscoDevice.getConsole and
+    Device.getPort("Console"), each asked for the remote port name
+    and the link. Live 9.0.1 showed one route can answer empty
+    while the cable is plugged in, so no single route decides.
+    """
+    device = [("network", []), ("getDeviceAt", [(4, index)])]
+    routes = [device + [("getConsole", [])],
+              device + [("getPort", [(8, "Console")])]]
+    return [route + [(method, [])] for route in routes
+            for method in ("getRemotePortName", "getLink")]
+
+
+_WRONG_REMOTE_RE = re.compile(
+    r"(?i)^(aux|async|ethernet|fastethernet|gigabitethernet|"
+    r"serial|console|modem|coaxial|wireless|vlan|loopback)"
+    r"[0-9/]*$")
+
+
+def _remote_port_verdict(fields):
+    """True only for an RS232 far end, False for a wrong port.
+
+    The console cable counts only when the far end of the device
+    Console port is a PC RS232 port. A cable to Aux, FastEthernet,
+    GigabitEthernet, Serial, or another Console port is explicit
+    evidence against, even when a link object exists: live QA
+    2026-12-26 plugged the cable into Aux and Ethernet ports and
+    the old any-signal logic still let the session configure.
+    No recognisable port name means no verdict from this probe.
+    """
+    values = []
+
+    def collect(value):
+        if isinstance(value, dict):
+            for item in value.values():
+                collect(item)
+        elif isinstance(value, (list, tuple, set)):
+            for item in value:
+                collect(item)
+        elif value is not None:
+            values.append(str(value).strip())
+
+    collect(fields)
+    for value in values:
+        compact = re.sub(r"[^A-Za-z0-9/]", "", value)
+        if compact.lower() == "rs232":
+            return True
+    for value in values:
+        compact = re.sub(r"[^A-Za-z0-9/]", "", value)
+        if _WRONG_REMOTE_RE.match(compact):
+            return False
+    return None
+
+
+def _link_error_state(exc):
+    """Link evidence hidden in a getLink IPC error message.
+
+    Live Packet Tracer 9.0.1 audit 2026-12-26: getLink never
+    answers normally. With the console cable plugged in it errors
+    naming a Cable cache entry with a uuid filled in. With no
+    cable it errors naming a Link cache entry with the uuid
+    empty. That error text is the distinction, so read it: True
+    for a cable entry with a uuid, False for an empty link entry,
+    None for any other error, which stays unknown.
+    """
+    text = str(exc)
+    if "Cable" in text and re.search(
+            r"IPC Cache entry:?\s*['\"]?[0-9A-Za-z{][^'\"]{3,}",
+            text):
+        return True
+    if "Link" in text and "IPC Cache entry" in text and \
+            not re.search(
+                r"IPC Cache entry:?\s*['\"]?[0-9A-Za-z{][^'\"]{3,}",
+                text):
+        return False
+    return None
+
+
+# CONNECT_TYPES from the official IPC API reference. Only the
+# console family counts as a console cable. Live .pka QA
+# 2026-12-26: a green straight-through cable from PC-A RS232 to
+# R1 Console reported type 8100 and still opened a session under
+# the old owner-only check, because the owner probe proves a PC
+# is at the far end, not which cable or port it used.
+CONSOLE_CABLE_TYPES = {8102, 8108}  # ETHERNET_ROLL, CONSOLE
+CABLE_TYPE_NAMES = {
+    8100: "straight-through", 8101: "crossover",
+    8102: "rollover console", 8103: "fiber", 8104: "phone",
+    8105: "cable", 8106: "serial", 8107: "auto",
+    8108: "console", 8109: "wireless", 8110: "coaxial",
+    8111: "octal", 8112: "cellular", 8113: "usb",
+    8114: "custom-io",
+}
+
+
+def _console_link_probes(index, name):
+    """Chains reading cable type and both endpoints of the link
+    on the device Console port, via both routes to that port.
+
+    Live 9.0.1: getLink alone errors naming a Cable cache entry
+    with a uuid when a cable is there and an empty Link entry
+    when it is not, but chained calls through getLink answer
+    normally: getConnectionType returned 8100 for the green
+    straight-through cable, getPort1 Console owned by R1,
+    getPort2 RS 232 owned by PC-A.
+    """
+    device = [("network", []), ("getDeviceAt", [(4, index)])]
+    routes = [device + [("getConsole", [])],
+              device + [("getPort", [(8, "Console")])]]
+    chains = []
+    for route in routes:
+        link = route + [("getLink", [])]
+        chains.append(link + [("getConnectionType", [])])
+        for end in ("getPort1", "getPort2"):
+            chains.append(link + [(end, []), ("getName", [])])
+            chains.append(link + [(end, []),
+                                  ("getOwnerDevice", []),
+                                  ("getName", [])])
+    return chains
+
+
+def _last_value(fields):
+    if isinstance(fields, (list, tuple)) and fields:
+        return str(fields[-1]).strip()
+    return str(fields).strip() if fields is not None else ""
+
+
+def _norm_port(value):
+    return re.sub(r"[^A-Za-z0-9]", "", value or "").lower()
+
+
+def console_state(pt, index, name=None, pc_names=None):
+    """Console cable verdict, default deny.
+
+    Yudha rule 2026-12-26: in Physical mode a configuration
+    session opens only on positive proof of a console cable
+    from a PC RS232 port to the device Console port. Every
+    other state is refused: straight-through, crossover, any
+    other cable type, FastEthernet, Auxiliary, any other port,
+    no cable, and unknown with no positive console proof.
+
+    verdict True (reason console-cable) only when the link on
+    the Console port reports a console cable type (8108, or
+    rollover 8102) and its endpoints are this device Console
+    port and a PC RS232 port. pc_names, when given, is the set
+    of PC names in the topology and decides owner-is-PC
+    exactly. verdict False otherwise, with reason wrong-cable,
+    wrong-port, no-cable, or unknown. There is no None verdict:
+    unknown denies in Physical mode, and Logical mode never
+    consults this verdict to block.
+    """
+    answered = 0
+    remote_wrong = False
+    for chain in _console_probes(index):
+        if chain[-1][0] != "getRemotePortName":
+            continue
+        try:
+            fields = pt.call(chain)
+        except Exception:  # noqa: BLE001 - shape read below
+            continue
+        answered += 1
+        if _remote_port_verdict(fields) is False:
+            remote_wrong = True
+    # Cable type and endpoints, per route to the Console port.
+    link_probes = _console_link_probes(index, name)
+    routes = [link_probes[offset:offset + 5]
+              for offset in range(0, len(link_probes), 5)]
+    link_empty = 0
+    for chains in routes:
+        info = {}
+        for chain, key in zip(chains, ("type", "p1", "p1_owner",
+                                       "p2", "p2_owner")):
+            try:
+                info[key] = _last_value(pt.call(chain))
+                answered += 1
+            except Exception as exc:  # noqa: BLE001 - shape matters
+                if _link_error_state(exc) is False:
+                    link_empty += 1
+                info[key] = None
+        cable_type = None
+        if info["type"]:
+            try:
+                cable_type = int(float(info["type"]))
+            except ValueError:
+                cable_type = None
+        info["cable_type"] = cable_type
+        if cable_type is not None and \
+                cable_type not in CONSOLE_CABLE_TYPES:
+            return {"verdict": False, "reason": "wrong-cable",
+                    "cable_type": cable_type, "answered": answered}
+        if cable_type in CONSOLE_CABLE_TYPES:
+            ends = {(info["p1_owner"], _norm_port(info["p1"])),
+                    (info["p2_owner"], _norm_port(info["p2"]))}
+            far = None
+            for owner, port in ends:
+                if port == "rs232":
+                    far = owner
+            console_end = any(
+                port == "console" and (name is None or owner == name)
+                for owner, port in ends)
+            if console_end and far and far != name and \
+                    (pc_names is None or far in pc_names):
+                return {"verdict": True, "reason": "console-cable",
+                        "cable_type": cable_type,
+                        "answered": answered}
+            return {"verdict": False, "reason": "wrong-port",
+                    "cable_type": cable_type, "answered": answered}
+    if remote_wrong:
+        return {"verdict": False, "reason": "wrong-port",
+                "answered": answered}
+    if link_empty:
+        return {"verdict": False, "reason": "no-cable",
+                "answered": answered}
+    return {"verdict": False, "reason": "unknown",
+            "answered": answered}
+
+def console_connected(pt, index):
+    """True only on positive console cable proof, else False."""
+    return console_state(pt, index)["verdict"]
+
+
+def _parse_power(fields):
+    """True/False from a getPower return, None when unreadable."""
+    value = fields[-1] if isinstance(fields, (list, tuple)) \
+        and fields else fields
+    text = str(value).strip().lower()
+    if text in ("true", "1", "yes", "on"):
+        return True
+    if text in ("false", "0", "no", "off"):
+        return False
+    return None
+
+
+def device_power(pt, index):
+    """Device power state over IPC, None when IPC cannot tell.
+
+    Device.getPower is in the official IPC API reference, for
+    PCs and IOS devices alike. Live QA 2026-12-26: with the PC
+    powered off the console session still opened, because power
+    was never read.
+    """
+    try:
+        return _parse_power(pt.call(
+            [("network", []), ("getDeviceAt", [(4, index)]),
+             ("getPower", [])]))
+    except Exception:  # noqa: BLE001 - unknown power
+        return None
+
+
+def _console_owner_probes(index, name):
+    """Chains to the device at the far end of the console cable."""
+    device = [("network", []), ("getDeviceAt", [(4, index)])]
+    routes = [device + [("getConsole", [])],
+              device + [("getPort", [(8, "Console")])]]
+    chains = []
+    for route in routes:
+        other = route + [("getLink", []),
+                         ("getOtherPort", [(8, name or ""),
+                                           (8, "Console")]),
+                         ("getOwnerDevice", [])]
+        chains.append(other + [("getName", [])])
+        chains.append(other + [("getPower", [])])
+    return chains
+
+
+def console_pc_state(pt, index, name):
+    """(PC name, PC power) at the far end, either may be None."""
+    pc_name = None
+    pc_power = None
+    for chain in _console_owner_probes(index, name):
+        try:
+            fields = pt.call(chain)
+        except Exception:  # noqa: BLE001 - unknown far end
+            continue
+        if chain[-1][0] == "getName":
+            value = str(fields[-1]).strip() if fields else ""
+            if value and value != name and \
+                    value.lower() not in _NULL_MARKERS:
+                pc_name = value
+        else:
+            power = _parse_power(fields)
+            if power is not None:
+                pc_power = power
+    return pc_name, pc_power
+
+
+def diagnose_console(pt, only_name=None):
+    """Raw IPC returns per device, for one manual diagnostic run.
+
+    Prints exactly what Packet Tracer answers for the workspace
+    mode and every console probe, so the live return shapes can
+    be read off instead of guessed. Contains no key or secret:
+    only device names, models, and probe returns.
+    """
+    lines = []
+    try:
+        raw = pt.call([("appWindow", []), ("isPhysicalMode", [])])
+        lines.append(f"isPhysicalMode raw: {raw!r}")
+    except Exception as exc:  # noqa: BLE001 - report, do not hide
+        lines.append(f"isPhysicalMode error: {exc!r}")
+    count = int(pt.call([("network", []),
+                         ("getDeviceCount", [])])[-1])
+    for index in range(count):
+        base = [("network", []), ("getDeviceAt", [(4, index)])]
+        try:
+            name = pt.call(base + [("getName", [])])[-1]
+        except Exception:  # noqa: BLE001
+            continue
+        if only_name and name != only_name:
+            continue
+        try:
+            model = pt.call(base + [("getModel", [])])[-1]
+        except Exception:  # noqa: BLE001
+            model = "?"
+        state = console_state(pt, index, name)
+        lines.append(f"device index={index} name={name!r} "
+                     f"model={model!r} "
+                     f"verdict={state['verdict']!r} "
+                     f"reason={state['reason']!r} "
+                     f"power={device_power(pt, index)!r} "
+                     f"console_pc={console_pc_state(pt, index, name)!r}")
+        chains = _console_probes(index) \
+            + _console_link_probes(index, name) \
+            + _console_owner_probes(index, name) \
+            + [base + [("getRs232Port", []),
+                       ("getRemotePortName", [])],
+               base + [("getPower", [])]]
+        for chain in chains:
+            label = ".".join(step for step, _ in chain[2:])
+            try:
+                lines.append(f"  {label} raw: {pt.call(chain)!r}")
+            except Exception as exc:  # noqa: BLE001
+                lines.append(f"  {label} error: {exc!r}")
+    return "\n".join(lines)
+
+
+def needs_console(device):
+    """Physical IOS device with no usable console path.
+
+    Default deny: anything but positive console cable proof
+    blocks, including wrong cable, wrong port, no cable, and
+    unknown. A proven Logical workspace (physical False) never
+    blocks; unknown workspace (None) is not proof of Logical.
+    """
+    return bool(device.get("physical") is not False
+                and not is_pc_device(device)
+                and (device.get("console") is not True
+                     or device.get("console_pc_power") is False))
+
+
+def console_steps(device, devices):
+    """Exact steps to connect the console cable, for the menu refusal."""
+    pcs = [d["name"] for d in devices if is_pc_device(d)]
+    pc_text = (" or ".join(pcs) if pcs else "a PC in the topology")
+    if device.get("console_pc_power") is False \
+            and device.get("console") is not False:
+        pc = device.get("console_pc") or pc_text
+        return (f"[ChaserTTY] The console PC for {device['name']} "
+                "is powered off in Physical mode. No session was "
+                "opened.\r\n"
+                f"1. Power on {pc} in Packet Tracer Physical "
+                "mode. The console cable must run from its RS232 "
+                f"port to the Console port of {device['name']}.\r\n"
+                "2. Come back here and press r to refresh.\r\n"
+                f"3. Pick {device['name']} again once it shows "
+                "free.\r\n")
+    return (f"[ChaserTTY] {device['name']} needs a console cable "
+            "in Physical mode. No session was opened.\r\n"
+            f"1. In Packet Tracer Physical mode, connect a console "
+            f"cable (the blue console cable) from {pc_text} "
+            f"(RS232 port) to the Console port of "
+            f"{device['name']}. Straight-through, crossover, and "
+            "every other cable do not count, and neither do Aux "
+            "or Ethernet ports. Configuration requires the "
+            "console cable.\r\n"
+            "2. Come back here and press r to refresh.\r\n"
+            f"3. Pick {device['name']} again once it shows free.\r\n")
 
 
 def list_devices(pt):
@@ -1016,8 +1472,18 @@ def list_devices(pt):
     prompts are included, proven live with ipconfig and ping on
     PC0 2026-12-24. An empty
     prompt is kept: a logged-out console at Press RETURN has none.
+
+    Each device also carries physical (True, False for proven
+    Logical, or None when the workspace is unknown) and console
+    (True only on positive console cable proof, else False).
+    The console check
+    only matters in the Physical workspace, where an activity can
+    require a real console cable from a PC before the CLI answers.
+    In Logical mode there is normally no console cable and the CLI
+    works over IPC, so nothing is blocked there.
     """
     count = int(pt.call([("network", []), ("getDeviceCount", [])])[-1])
+    physical = physical_mode(pt)
     devices = []
     for index in range(count):
         base = [("network", []), ("getDeviceAt", [(4, index)])]
@@ -1033,8 +1499,46 @@ def list_devices(pt):
             model = pt.call(base + [("getModel", [])])[-1]
         except Exception:  # noqa: BLE001
             model = ""
-        devices.append({"index": index, "name": name, "model": model,
-                        "prompt": prompt})
+        device = {"index": index, "name": name, "model": model,
+                  "prompt": prompt, "physical": physical,
+                  "console": None, "console_reason": None,
+                  "console_pc": None, "console_pc_power": None,
+                  "power": device_power(pt, index)
+                  if physical is not False else None}
+        devices.append(device)
+    if physical is not False:
+        pcs = [d for d in devices if is_pc_device(d)]
+        pc_names = {d["name"] for d in pcs}
+        for device in devices:
+            if is_pc_device(device):
+                continue
+            state = console_state(pt, device["index"],
+                                  device["name"], pc_names)
+            device["console"] = state["verdict"]
+            device["console_reason"] = state["reason"]
+            if state["verdict"] is True:
+                pc_name, pc_power = console_pc_state(
+                    pt, device["index"], device["name"])
+                device["console_pc"] = pc_name
+                device["console_pc_power"] = pc_power
+        for device in devices:
+            if is_pc_device(device):
+                continue
+            if device["console_pc"]:
+                for pc in pcs:
+                    if pc["name"] == device["console_pc"] and \
+                            pc["power"] is not None:
+                        device["console_pc_power"] = pc["power"]
+            elif device["console"] is True and \
+                    device["console_pc_power"] is None and pcs and \
+                    all(pc["power"] is False for pc in pcs):
+                # Cable proven plugged in, far end unreadable,
+                # but every PC in the topology is off, so no
+                # console path can be alive. Only for verdict
+                # True: a device with no cable stays needs
+                # console cable, never console PC off (audit
+                # 2026-12-26, S1 and S2 mislabelled).
+                device["console_pc_power"] = False
     return devices
 
 
@@ -1047,6 +1551,11 @@ def format_menu(devices, registry=None, owner=None,
         model = f" ({device['model']})" if device["model"] else ""
         status = registry.status(device["name"], owner) \
             if registry is not None else "free"
+        if status == "free" and needs_console(device):
+            status = "console PC off" \
+                if device.get("console_pc_power") is False \
+                and device.get("console") is not False \
+                else "needs console cable"
         port = device_port(device["index"], device_ports)
         where = f"port {port}" if port is not None else "menu only"
         lines.append(f"  {number}. {device['name']}{model} "
@@ -1056,7 +1565,12 @@ def format_menu(devices, registry=None, owner=None,
 
 
 def devices_signature(devices):
-    return tuple((d["index"], d["name"], d["model"]) for d in devices)
+    # Console state included: plugging the cable in Physical mode
+    # must redraw the menu without a manual refresh.
+    return tuple((d["index"], d["name"], d["model"],
+                  d.get("physical"), d.get("console"),
+                  d.get("console_pc_power"), d.get("power"))
+                 for d in devices)
 
 
 def _open_device(pt, device_index):
@@ -1078,7 +1592,8 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                   reconnect_delay=1.0, max_delay=5.0,
                   error_hold=120.0, menu_refresh_interval=2.0,
                   registry=None, log_dir="logs", auto_index=None,
-                  device_ports=DEVICE_PORT_COUNT):
+                  device_ports=DEVICE_PORT_COUNT, dialog_timeout=3.0,
+                  console_check_interval=1.0):
     """Serve one PuTTY session, reconnecting to Packet Tracer as needed.
 
     Closing Packet Tracer, or connecting PuTTY before it is open, no
@@ -1209,6 +1724,20 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
     pc_resize_pending = False  # size changed, paint when safe
     size_parser = WindowSizeParser()
     password_hint_shown = False
+    dialog_deadline = None  # dialog answer sent, awaiting reply
+    dialog_hint_shown = False
+    silent_deadline = None  # Physical session opened, no prompt yet
+    silent_hint_shown = False
+    dialog_kind = "initial configuration"
+    # In-session console guard (Physical only): cable pulled or
+    # moved mid-session, or the console PC powered off, must end
+    # the session with a clear message instead of letting the
+    # CLI keep answering over IPC. Live QA 2026-12-26 cases 5,
+    # 6, and 9 all kept configuring after the cable moved.
+    session_physical = False
+    session_console_proven = False
+    console_misses = 0
+    next_console_check = 0.0
     histories = {}
     saved_states = {}  # device name -> prompt state left via Ctrl+]
     escape_pending = False  # Ctrl+Shift+6 sent, next byte is escape char
@@ -1241,9 +1770,12 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         safe_send(PC_BG_PAINT)
 
     def forward(text):
-        nonlocal password_hint_shown
+        nonlocal password_hint_shown, dialog_deadline, silent_deadline
         if line is None:
             return  # menu is showing, device output is not ours
+        if text.strip():
+            dialog_deadline = None  # device answered, dialog moved on
+            silent_deadline = None  # device answered, not silent
         if capture["active"]:
             capture["buf"] += text
             capture["last"] = time.monotonic()
@@ -1403,14 +1935,49 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         safe_send(f"[ChaserTTY] Sending {len(lines)} lines from "
                   f"{path}, one per prompt. Ctrl+C stops.\r\n")
 
+    def broadcast_skip_reason(device):
+        """Why a device cannot take a broadcast, or None if ready.
+
+        Physical mode is strict, audit 2026-12-26: only a device
+        with a proven console cable (verdict True), powered on,
+        whose console PC is not powered off, is a target. A
+        device with no cable, a wrong port, or no power is
+        skipped and reported, never claimed as sent. Logical
+        mode has no cable by design, so only a known powered
+        off device is skipped there.
+        """
+        if is_pc_device(device):
+            return "PC"
+        if re.search(r"(?i)password\s*:\s*$",
+                     device.get("prompt", "")):
+            return "at Password: prompt"
+        if device.get("physical") is not False:
+            if device.get("console") is not True:
+                return "needs console cable"
+            if device.get("power") is not True:
+                return "powered off"
+            if device.get("console_pc_power") is False:
+                return "console PC off"
+        elif device.get("power") is False:
+            return "powered off"
+        return None
+
     def broadcast_targets():
         devices = list_devices(pt)
-        return [d for d in devices
-                if d["name"] != selected_name
-                and registry.status(d["name"], session_id) == "free"
-                and not is_pc_device(d)
-                and not re.search(
-                    r"(?i)password\s*:\s*$", d.get("prompt", ""))]
+        targets, skipped = [], []
+        for d in devices:
+            if d["name"] == selected_name:
+                continue
+            if registry.status(d["name"], session_id) != "free":
+                skipped.append((d["name"], "in use"))
+                continue
+            reason = broadcast_skip_reason(d)
+            if reason:
+                if not is_pc_device(d):
+                    skipped.append((d["name"], reason))
+                continue
+            targets.append(d)
+        return targets, skipped
 
     def ask_broadcast(command_text):
         nonlocal broadcast_pending
@@ -1419,7 +1986,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                       + editor.prompt)
             return
         try:
-            targets = broadcast_targets()
+            targets, skipped = broadcast_targets()
         except Exception as exc:  # noqa: BLE001
             safe_send(f"[ChaserTTY] Broadcast failed: {exc}\r\n"
                       + editor.prompt)
@@ -1429,9 +1996,14 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         # or freed while the user reads the prompt must not join a
         # broadcast they never saw in the list.
         broadcast_pending = (command_text, list(targets))
+        skip_text = ""
+        if skipped:
+            skip_text = " Skipped: " + ", ".join(
+                f"{name} ({reason})" for name, reason in skipped) \
+                + "."
         safe_send(f"[ChaserTTY] Broadcast '{command_text}' to "
-                  f"{names}? Type yes to send, anything else "
-                  "cancels.\r\n")
+                  f"{names}?{skip_text} Type yes to send, anything "
+                  "else cancels.\r\n")
 
     def do_broadcast(command_text, targets):
         sent, skipped = [], []
@@ -1442,19 +2014,22 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
             current = {}
         for stored in targets:
             device = current.get((stored["index"], stored["name"]))
-            if device is None or is_pc_device(device) or re.search(
-                    r"(?i)password\s*:\s*$", device.get("prompt", "")):
-                skipped.append(stored["name"])
+            if device is None:
+                skipped.append(f"{stored['name']} (gone)")
+                continue
+            reason = broadcast_skip_reason(device)
+            if reason:
+                skipped.append(f"{device['name']} ({reason})")
                 continue
             if not registry.acquire(device["name"], session_id):
-                skipped.append(device["name"])
+                skipped.append(f"{device['name']} (in use)")
                 continue
             try:
                 pt.call(device_line(device["index"])
                         + [("enterCommand", [(8, command_text)])])
                 sent.append(device["name"])
             except Exception:  # noqa: BLE001
-                skipped.append(device["name"])
+                skipped.append(f"{device['name']} (send failed)")
             finally:
                 registry.release(device["name"], session_id)
         safe_send("[ChaserTTY] Broadcast sent to: "
@@ -1464,6 +2039,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
 
     def process_items(items):
         nonlocal escape_pending, broadcast_pending
+        nonlocal dialog_deadline, dialog_hint_shown, dialog_kind
         for kind, value in items:
             if kind == "send":
                 safe_send(value)
@@ -1509,6 +2085,22 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                     return
                 if not out_filter.waiting_password:
                     transcript(editor.prompt + value)
+                if out_filter.waiting_input:
+                    # Answering a dialog question with no console
+                    # cable in Physical mode used to hang in
+                    # silence, on switches too. Arm the guard for
+                    # every question, initial and setup alike: any
+                    # device output clears it in forward(), silence
+                    # shows why. The answer itself is forwarded
+                    # unchanged below.
+                    dialog_kind = "initial configuration" \
+                        if "initial configuration dialog" in \
+                        (editor.prompt or "") else "setup"
+                    if dialog_kind == "initial configuration":
+                        out_filter.dialog_mode = True
+                    dialog_deadline = time.monotonic() \
+                        + dialog_timeout
+                    dialog_hint_shown = False
                 pending.append(value)
             elif kind == "tab":
                 do_tab()
@@ -1568,8 +2160,27 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         nonlocal line, line_uuid, selected, selected_name, escape_pending
         nonlocal password_hint_shown, selected_pc
         nonlocal pc_window_size, pc_resize_pending, next_pc_size_poll
+        nonlocal session_physical, session_console_proven
+        nonlocal console_misses, next_console_check
+        nonlocal silent_deadline, silent_hint_shown
         escape_pending = False
         password_hint_shown = False
+        opened_device = None
+        if menu_mode:
+            # Direct device ports bypass the menu pick, so the
+            # console check runs here too. A fixed --device-index
+            # is the explicit fallback and is never blocked.
+            try:
+                devices = list_devices(pt)
+            except Exception:  # noqa: BLE001 - open will report it
+                devices = []
+            for device in devices:
+                if device["index"] == index:
+                    opened_device = device
+                    if needs_console(device):
+                        safe_send("\r\n"
+                                  + console_steps(device, devices))
+                        return False
         try:
             name, prompt, new_line, new_uuid = _open_device(pt, index)
         except Exception as exc:  # noqa: BLE001
@@ -1584,6 +2195,28 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
             registry.release(selected_name, session_id)
         selected, selected_name = index, name
         selected_pc = is_pc_prompt(prompt)
+        session_physical = bool(opened_device
+                                and opened_device.get("physical")
+                                is not False
+                                and not selected_pc)
+        session_console_proven = bool(
+            opened_device and opened_device.get("console") is True)
+        console_misses = 0
+        next_console_check = time.monotonic() \
+            + console_check_interval
+        # Silent session guard, audit 2026-12-26 case 5: a
+        # Physical device with no cable or no power can open
+        # with no prompt and then say nothing, and the dialog
+        # guard never arms because no question was answered.
+        # Arm a deadline instead. Any device output clears it
+        # in forward(); silence prints the likely cause and
+        # the way out. The session is never cut by this guard.
+        silent_hint_shown = False
+        silent_deadline = time.monotonic() + dialog_timeout \
+            if not selected_pc and not (prompt or "").strip() \
+            and physical_mode(pt) is not False else None
+        out_filter.dialog_mode = bool(
+            prompt and "initial configuration dialog" in prompt)
         pc_window_size = None
         pc_resize_pending = False
         next_pc_size_poll = 0.0
@@ -1601,6 +2234,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
             out_filter._pager_waiting = state["pager"]
             out_filter._more_shown = state["pager"]
             out_filter._pager_seen = state["pager"]
+            out_filter.dialog_mode = state.get("dialog_mode", False)
             editor.secret = state["waiting_password"]
             editor.record_history = not state["waiting_input"]
         editor.history = histories.get(name, [])
@@ -1660,7 +2294,12 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
     def back_to_menu():
         nonlocal line, line_uuid, selected, selected_name, menu_input
         nonlocal escape_pending, next_menu_refresh, out_filter, selected_pc
-        nonlocal pc_window_size, pc_resize_pending
+        nonlocal pc_window_size, pc_resize_pending, dialog_deadline
+        nonlocal session_physical, session_console_proven
+        nonlocal console_misses, silent_deadline
+        session_physical = False
+        session_console_proven = False
+        console_misses = 0
         if selected_pc:
             # Restore PuTTY window background and colors, clear so
             # no black box is left behind the menu.
@@ -1672,6 +2311,8 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         pc_resize_pending = False
         config_lines.clear()
         escape_pending = False
+        dialog_deadline = None
+        silent_deadline = None
         if selected_name:
             histories[selected_name] = editor.history
             saved_states[selected_name] = {
@@ -1682,6 +2323,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                 "busy": out_filter.busy,
                 "pager": out_filter.pager_active
                 or out_filter.more_shown or out_filter.pager_seen,
+                "dialog_mode": out_filter.dialog_mode,
             }
         editor.secret = False
         editor.record_history = True
@@ -1740,6 +2382,16 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                         return
                     if 1 <= int(choice) <= len(menu_devices):
                         device = menu_devices[int(choice) - 1]
+                        if needs_console(device):
+                            # Refuse before any session opens: in
+                            # Physical mode this CLI cannot answer
+                            # until the console cable is connected,
+                            # and opening it only hangs at the
+                            # initial configuration dialog.
+                            safe_send(console_steps(device,
+                                                    menu_devices))
+                            show_menu()
+                            return
                         if open_selected(device["index"]):
                             return
                         refresh_menu(force=True, prefix="")
@@ -2060,6 +2712,92 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                 if data:
                     process_input(data)
                 flush_pending()
+                if menu_mode and session_physical \
+                        and line is not None and not selected_pc \
+                        and pt is not None \
+                        and not capture["active"] \
+                        and time.monotonic() >= next_console_check:
+                    next_console_check = time.monotonic() \
+                        + console_check_interval
+                    if physical_mode(pt) is False:
+                        # Switched to Logical mid-session: no cable
+                        # is normal there, never disturb the CLI.
+                        # Keep session_physical set so the check
+                        # resumes if the user flips back to
+                        # Physical with the cable gone. Pipeline
+                        # QA 2026-12-26: clearing it here let a
+                        # cable removed during a Logical detour
+                        # stay undetected back in Physical.
+                        pass
+                    else:
+                        state = console_state(pt, selected, selected_name)
+                        pc_name, pc_power = (None, None)
+                        if state["verdict"] is True:
+                            pc_name, pc_power = console_pc_state(
+                                pt, selected, selected_name)
+                        lost = None
+                        if state["verdict"] is False:
+                            lost = {"wrong-port": "wrong port",
+                                    "wrong-cable": "wrong cable",
+                                    }.get(state["reason"],
+                                          "cable removed")
+                        elif pc_power is False:
+                            lost = "console PC powered off"
+                        elif state["verdict"] is True:
+                            session_console_proven = True
+                            console_misses = 0
+                        elif session_console_proven:
+                            # Was proven connected, now IPC stops
+                            # answering for the cable. Three misses
+                            # in a row is a pulled cable, one miss
+                            # can be a transient IPC hiccup.
+                            console_misses += 1
+                            if console_misses >= 3:
+                                lost = "cable removed"
+                        if lost:
+                            safe_send(
+                                "\r\n[ChaserTTY] Console connection "
+                                f"to {selected_name} lost ({lost}) "
+                                "in Physical mode. Session closed, "
+                                "back to the device menu. Reconnect "
+                                "the console cable from a powered PC "
+                                "RS232 port to the Console port, "
+                                "then pick the device again.\r\n")
+                            back_to_menu()
+                if dialog_deadline is not None \
+                        and not dialog_hint_shown \
+                        and line is not None \
+                        and time.monotonic() >= dialog_deadline:
+                    dialog_hint_shown = True
+                    dialog_deadline = None
+                    safe_send(
+                        "\r\n[ChaserTTY] The device did not answer "
+                        f"the {dialog_kind} dialog. In "
+                        "Physical mode this usually means the "
+                        "console cable is not connected from a PC "
+                        f"to {selected_name}, or the device is "
+                        "powered off.\r\n"
+                        "Connect the console cable in Physical "
+                        "mode, or check the power, then press "
+                        "Enter here. Ctrl+] returns to the device "
+                        "menu.\r\n")
+                if silent_deadline is not None \
+                        and not silent_hint_shown \
+                        and line is not None \
+                        and time.monotonic() >= silent_deadline:
+                    silent_hint_shown = True
+                    silent_deadline = None
+                    safe_send(
+                        "\r\n[ChaserTTY] The device did not answer: "
+                        f"no prompt from {selected_name}. In "
+                        "Physical mode this usually means the "
+                        "console cable is not connected from a PC "
+                        f"to {selected_name}, or the device is "
+                        "powered off.\r\n"
+                        "Connect the console cable in Physical "
+                        "mode, or check the power, then press "
+                        "Enter here. Ctrl+] returns to the device "
+                        "menu.\r\n")
             except Exception as exc:  # noqa: BLE001
                 log(f"connection lost: {exc}")
                 if pt is not None:
@@ -2097,6 +2835,11 @@ def main(argv=None):
                         help="also listen on 2331..2330+N (indexes "
                              "0..N-1), one port "
                              "per topology index, 0 disables")
+    parser.add_argument("--diagnose-console", nargs="?", const="",
+                        default=None, metavar="DEVICE",
+                        help="print raw IPC console probe returns "
+                             "for DEVICE (or all devices) and exit; "
+                             "no PuTTY listener is started")
     parser.add_argument("--version", action="version",
                         version=f"ChaserTTY {__version__}")
     args = parser.parse_args(argv)
@@ -2108,6 +2851,15 @@ def main(argv=None):
                  "Run: python tools/setup.py --force")
     if not app_key:
         sys.exit("[ChaserTTY] No APP_KEY found. Run: python tools/setup.py")
+    if args.diagnose_console is not None:
+        pt = PTMP(app_id, app_key)
+        try:
+            pt.connect()
+            pt.start_reader()
+            print(diagnose_console(pt, args.diagnose_console or None))
+        finally:
+            pt.close()
+        return
     if args.device_index is None:
         # Fallback: "device_index" in config.local.json skips the menu.
         here = os.path.dirname(os.path.abspath(__file__))

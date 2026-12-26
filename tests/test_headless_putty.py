@@ -224,6 +224,11 @@ class FakeIOS:
         self.marker_split = marker_split  # None, "early", "late"
         self.commands = []
         self.connections = 0
+        self.physical = False  # Physical workspace shown
+        self.console_links = set()  # device names with console cable
+        self.console_cable_type = {}
+        self.console_remote = {}  # device name -> far-end port name
+        self.pc_power = {}  # PC name -> bool, default on
         self.current = None
         self.listener = None
         self.port = None
@@ -345,6 +350,41 @@ class FakeIOS:
         if dev["mode"] == "logout":
             return  # logged out: commands do nothing, RETURN wakes it
         if dev["mode"] == "dialog":
+            if dev.get("dialog_stuck"):
+                return  # no console cable: answer goes nowhere
+            answer = cmd.lower()
+            step = dev.get("setup_step")
+            if step is None and answer == "yes":
+                dev["setup_step"] = 1
+                self._output(conn, "\nWould you like to enter basic "
+                                   "management setup? [yes/no]: ")
+                return
+            if step is not None:
+                if dev.get("setup_stuck"):
+                    return  # setup question never answered
+                if step == 1:
+                    if answer != "yes":
+                        dev["mode"] = "user"
+                        dev.pop("setup_step", None)
+                        self._output(conn, f"\n{self.prompt_of(dev)}")
+                        return
+                    dev["setup_step"] = 2
+                    self._output(conn, "\nEnter host name [Router]: ")
+                    return
+                if step == 2:
+                    dev["setup_step"] = 3
+                    # Plain colon, no bracket: the shape that used
+                    # to swallow every setup answer.
+                    self._output(conn, "\nEnter enable secret: ")
+                    return
+                if step == 3:
+                    dev["setup_step"] = 4
+                    self._output(conn, "\nEnter enable password: ")
+                    return
+                dev["mode"] = "user"
+                dev.pop("setup_step", None)
+                self._output(conn, f"\n{self.prompt_of(dev)}")
+                return
             dev["mode"] = "user"
             self._output(conn, f"\n{self.prompt_of(dev)}")
             return
@@ -577,11 +617,65 @@ class FakeIOS:
                         index = int(fields[fields.index("getDeviceAt") + 2])
                     dev = self.devices[index] if index is not None \
                         and index < len(self.devices) else None
-                    if "getDeviceCount" in fields:
+                    if "isPhysicalMode" in fields:
+                        value = "true" if self.physical else "false"
+                    elif "getDeviceCount" in fields:
                         value = str(len(self.devices))
                     elif dev is None:
                         conn.sendall(bridge.encode_frame([101, mid, "", ""]))
                         continue
+                    elif "getConnectionType" in fields or \
+                            "getPort1" in fields or \
+                            "getPort2" in fields:
+                        linked = dev["name"] in self.console_links \
+                            or dev["name"] in self.console_remote
+                        if not linked:
+                            conn.sendall(bridge.encode_frame(
+                                [101, mid, "Link",
+                                 "IPC Cache entry: "]))
+                            continue
+                        if "getConnectionType" in fields:
+                            value = str(self.console_cable_type.get(
+                                dev["name"], 8108))
+                        elif "getPort1" in fields:
+                            value = dev["name"] \
+                                if "getOwnerDevice" in fields \
+                                else "Console"
+                        elif "getOwnerDevice" in fields:
+                            value = "PC0"
+                        else:
+                            value = self.console_remote.get(
+                                dev["name"], "RS 232")
+                    elif "getPower" in fields:
+                        if "getOwnerDevice" in fields:
+                            value = str(self.pc_power.get(
+                                "PC0", True)).lower()
+                        elif dev["mode"] == "pc":
+                            value = str(self.pc_power.get(
+                                dev["name"], True)).lower()
+                        else:
+                            value = str(dev.get("power", True)).lower()
+                    elif "getOwnerDevice" in fields:
+                        value = "PC0" if dev["name"] in \
+                            self.console_links or dev["name"] in \
+                            self.console_remote else ""
+                    elif "getRemotePortName" in fields:
+                        if "getRs232Port" in fields:
+                            value = "Console" if self.console_links \
+                                or self.console_remote else ""
+                        elif dev["mode"] == "pc":
+                            conn.sendall(bridge.encode_frame(
+                                [101, mid, "Port", "no console"]))
+                            continue
+                        else:
+                            value = self.console_remote.get(
+                                dev["name"],
+                                "RS232" if dev["name"] in
+                                self.console_links else "")
+                    elif "getLink" in fields:
+                        value = "link-uuid" if dev["name"] in \
+                            self.console_links or dev["name"] in \
+                            self.console_remote else ""
                     elif "getName" in fields:
                         value = dev["name"]
                     elif "getModel" in fields:

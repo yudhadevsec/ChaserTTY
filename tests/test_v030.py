@@ -30,6 +30,16 @@ class RegistryTest(unittest.TestCase):
         self.assertTrue(bridge.is_pc_prompt("C:\\>"))
         self.assertFalse(bridge.is_pc_prompt("Router>"))
 
+    def test_setup_dialog_mid_question_recognised(self):
+        # Pipeline QA 2026-12-26: a router that answered yes to the
+        # initial dialog then disconnected vanished from the menu at
+        # "Enter enable secret: ", so the dialog could not be
+        # finished through the menu.
+        self.assertTrue(bridge.is_cli_prompt("  Enter enable secret: "))
+        self.assertTrue(bridge.is_cli_prompt("  Enter host name [Router]: "))
+        self.assertTrue(
+            bridge.is_cli_prompt("Configure SNMP Network Management? [no]: "))
+
 
 class ConsoleServerTest(unittest.TestCase):
     def setUp(self):
@@ -221,17 +231,22 @@ class ReviewFixTest(unittest.TestCase):
         self.assertEqual(bridge.device_port(19), 2350)
         self.assertIsNone(bridge.device_port(20))
         menu = bridge.format_menu([
-            {"index": 0, "name": "Router0", "model": "2911"},
-            {"index": 19, "name": "Router19", "model": "2911"},
-            {"index": 20, "name": "Router20", "model": "2911"},
+            {"index": 0, "name": "Router0", "model": "2911",
+             "physical": False},
+            {"index": 19, "name": "Router19", "model": "2911",
+             "physical": False},
+            {"index": 20, "name": "Router20", "model": "2911",
+             "physical": False},
         ])
         self.assertIn("Router0 (2911) [free] port 2331", menu)
         self.assertIn("Router19 (2911) [free] port 2350", menu)
         self.assertIn("Router20 (2911) [free] menu only", menu)
         self.assertNotIn("2351", menu)
         devices = [
-            {"index": 0, "name": "Router0", "model": "2911"},
-            {"index": 1, "name": "Router1", "model": "2911"},
+            {"index": 0, "name": "Router0", "model": "2911",
+             "physical": False},
+            {"index": 1, "name": "Router1", "model": "2911",
+             "physical": False},
         ]
         small = bridge.format_menu(devices, device_ports=1)
         self.assertIn("Router0 (2911) [free] port 2331", small)
