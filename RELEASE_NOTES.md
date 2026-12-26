@@ -1,3 +1,23 @@
+# ChaserTTY v0.3.2
+
+Tab completion fix. Set PuTTY local echo to Force off and local
+line editing to Force off before you connect.
+
+## Fixed
+
+- Tab and ? in config mode no longer exit config mode. The
+  completion query cleared the device line with Ctrl+C, and in
+  Packet Tracer one Ctrl+C in config mode exits to privileged
+  EXEC. The editor kept showing `(config)#` while the device sat
+  at `#`, so the next Tab on a config-only command such as
+  `security passwords min-length` did nothing and the mode looked
+  like it jumped. The line is now cleared with Ctrl+U, a leftover
+  help pager is quit with q, and the editor prompt follows the
+  device prompt if it changed anyway. Captured live 2026-12-26.
+- Tab waits for the prompt redraw instead of a fixed quiet gap,
+  so a slow completion redraw under load is not cut off and
+  reported as no completion.
+
 # ChaserTTY v0.3.1
 
 Physical console cable release. Set PuTTY local echo to Force off

@@ -576,7 +576,10 @@ class FakeIOS:
             return
         if byte == 9:  # Tab completion redraws prompt and line
             completed = {"sh": "show ", "en": "enable ",
-                         "show cl": "show clock "}.get(
+                         "show cl": "show clock ",
+                         "security pass": "security passwords ",
+                         "security passwords min-l":
+                             "security passwords min-length "}.get(
                              dev["line_text"], dev["line_text"])
             dev["line_text"] = completed
             self._output(conn, f"\n{self.prompt_of(dev)}{completed}")
@@ -584,9 +587,19 @@ class FakeIOS:
             self._output(conn, f"?\n  clock  Display the system clock\n"
                                f"  version  System hardware and software\n"
                                f"{self.prompt_of(dev)}{dev['line_text']}")
+        elif byte == 21:  # Ctrl+U deletes the line, mode kept, silent
+            dev["line_text"] = ""
         elif byte == 3:  # Ctrl+C
             dev["line_text"] = ""
-            self._output(conn, f"\n{self.prompt_of(dev)}")
+            if dev["mode"] == "config":
+                # Captured live in Packet Tracer 2026-12-26: one
+                # Ctrl+C in config mode exits to privileged EXEC.
+                dev["mode"] = "priv"
+                self._output(conn, f"\n{self.prompt_of(dev)}\n"
+                                   "%SYS-5-CONFIG_I: Configured from "
+                                   "console by console\n")
+            else:
+                self._output(conn, f"\n{self.prompt_of(dev)}")
         elif byte == 26:  # Ctrl+Z leaves config mode, syslog follows
             if dev["mode"] == "config":
                 dev["mode"] = "priv"
@@ -915,6 +928,36 @@ class HeadlessPuttyTest(unittest.TestCase):
                          "\n" + self.putty.screen())
         self.putty.type("clock\r")
         self.assertTrue(self.putty.wait_screen("*05:44:00"))
+
+    def test_tab_in_config_keeps_config_mode(self):
+        # Live bug 2026-12-26: the Tab query cleared the device
+        # line with Ctrl+C, which exits config mode in Packet
+        # Tracer. The editor kept showing (config)# while the
+        # device sat at #, so the next Tab on a config-only
+        # command did nothing and the mode looked like it jumped.
+        self.putty.type("enable\r")
+        self.assertTrue(self.putty.wait_cursor("Router#"))
+        self.putty.type("conf t\r")
+        self.assertTrue(self.putty.wait_cursor("Router(config)#"))
+        self.putty.type("security passwords min-l\t")
+        self.putty.settle(0.8)
+        self.assertEqual(
+            self.putty.cursor_line(),
+            "Router(config)#security passwords min-length",
+            "\n" + self.putty.screen())
+        # Tab again after clearing: still config, still completes.
+        self.putty.type(b"\x15")
+        self.putty.type("security pass\t")
+        self.putty.settle(0.8)
+        self.assertEqual(
+            self.putty.cursor_line(),
+            "Router(config)#security passwords",
+            "\n" + self.putty.screen())
+        self.putty.type(b"\x15")
+        self.putty.type("security passwords\r")
+        self.putty.settle(0.8)
+        self.assertEqual(self.putty.cursor_line(), "Router(config)#",
+                         "\n" + self.putty.screen())
 
     def test_help_question_mark(self):
         self.putty.type("show ?")
