@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 
 PT_HOST, PT_PORT = "127.0.0.1", 39000
 ENC = "utf-8"
@@ -1845,11 +1845,20 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         # Type code 8 (string) is required; 9 is rejected.
         pt.call(line + [("enterCommand", [(8, command)])])
 
-    def wait_quiet(quiet=0.12, timeout=2.0):
+    def wait_quiet(quiet=0.12, timeout=2.0, marker=None,
+                   allow_empty=False):
+        # With a marker, wait for the prompt redraw itself, not just
+        # a quiet gap: Packet Tracer echoes the typed prefix char by
+        # char and the completion redraw can land after a gap longer
+        # than quiet under load, which made Tab look dead. A longer
+        # quiet gap still ends the wait when no redraw is coming,
+        # e.g. an ambiguous completion that only beeps.
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if capture["buf"] and \
-                    time.monotonic() - capture["last"] >= quiet:
+            gap = time.monotonic() - capture["last"]
+            if (capture["buf"] or allow_empty) and gap >= quiet and \
+                    (marker is None or marker in capture["buf"]
+                     or gap >= 0.35):
                 return
             time.sleep(0.01)
 
@@ -1865,7 +1874,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
         try:
             for byte in prefix.encode(ENC) + key:
                 enter_char(byte)
-            wait_quiet()
+            wait_quiet(timeout=3.0, marker="\n" + editor.prompt)
             if key == b"?":
                 # Help can page. Walk the pages, collecting all of it,
                 # until the prompt and typed text are redrawn.
@@ -1875,15 +1884,35 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                         redraw not in capture["buf"] and pages < 20:
                     pages += 1
                     enter_char(32)
-                    wait_quiet()
+                    wait_quiet(timeout=3.0, marker=redraw)
             captured = capture["buf"]
-            # Clear the device line. Twice: the first Ctrl+C can land
-            # in the pager and only return to the typed line.
-            for _ in range(2):
+            # Clear the device line with Ctrl+U, never Ctrl+C: in
+            # Packet Tracer one Ctrl+C in config mode exits to
+            # privileged EXEC with a syslog line, captured live
+            # 2026-12-26. The cleanup output was swallowed, so the
+            # editor kept showing (config)# while the device sat at
+            # #, and the next Tab on a config-only command such as
+            # security passwords min-length did nothing. Ctrl+U
+            # deletes the line and keeps the mode. A pager left
+            # over from help is quit with q first, also mode-safe.
+            capture["buf"] = ""
+            capture["last"] = time.monotonic()
+            if "--More--" in captured and \
+                    "\n" + editor.prompt + prefix not in captured:
+                enter_char(ord("q"))
+                wait_quiet(quiet=0.08, timeout=1.0, allow_empty=True)
                 capture["buf"] = ""
                 capture["last"] = time.monotonic()
-                enter_char(3)
-                wait_quiet(quiet=0.08, timeout=1.0)
+            enter_char(21)  # Ctrl+U
+            wait_quiet(quiet=0.08, timeout=0.6, allow_empty=True)
+            # If the device prompt changed anyway, follow it instead
+            # of redrawing a stale prompt over the real mode.
+            prompts = re.findall(
+                r"(?m)^([A-Za-z0-9_.-]+(?:\([^)]*\))?[#>])",
+                capture["buf"])
+            if prompts:
+                editor.prompt = prompts[-1]
+                out_filter.prompt = prompts[-1]
             return captured
         finally:
             capture["active"] = False
