@@ -728,14 +728,17 @@ class PuttySession:
         listener.close()
         self.term = Terminal()
         self._lock = threading.Lock()
-        threading.Thread(target=self._pump, daemon=True).start()
-        threading.Thread(
+        self._pump_thread = threading.Thread(
+            target=self._pump, daemon=True, name="test-putty-pump")
+        self._pump_thread.start()
+        self._session_thread = threading.Thread(
             target=bridge.handle_client,
             args=(accepted, None, "net.chasertty.bridge", "test-key"),
             kwargs={"pt_port": fake.port, "reconnect_delay": 0.05,
                     "max_delay": 0.1, "menu_refresh_interval": 0.1,
                     **extra},
-            daemon=True).start()
+            daemon=True, name="test-bridge-session")
+        self._session_thread.start()
 
     def _pump(self):
         held = b""
@@ -823,7 +826,16 @@ class PuttySession:
         return False
 
     def close(self):
+        # Managed shutdown: wake both threads and join them, so no
+        # daemon session is left logging into interpreter shutdown
+        # (the Python 3.13 CI crash after all tests passed).
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         self.sock.close()
+        self._session_thread.join(timeout=5)
+        self._pump_thread.join(timeout=5)
 
 
 class HeadlessPuttyTest(unittest.TestCase):

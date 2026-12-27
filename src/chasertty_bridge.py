@@ -21,7 +21,31 @@ import threading
 import time
 import uuid
 
-__version__ = "0.3.2"
+__version__ = "0.3.3"
+
+_LOG_LOCK = threading.Lock()
+
+
+def safe_log(message):
+    """Write one bridge log line without racing interpreter shutdown.
+
+    Session and reader threads are daemons. On Python 3.13 a daemon
+    thread that prints while the interpreter is finalizing can hit a
+    fatal stdout-lock error after the work itself has finished, which
+    is how CI went red with all 144 tests passing. Drop the line once
+    finalization has started, serialize writers so lines cannot
+    interleave, and never let a closed stdout kill a session thread.
+    """
+    if sys.is_finalizing():
+        return
+    with _LOG_LOCK:
+        if sys.is_finalizing():
+            return
+        try:
+            print(f"[ChaserTTY] {message}", flush=True)
+        except (OSError, RuntimeError, ValueError):
+            pass
+
 
 PT_HOST, PT_PORT = "127.0.0.1", 39000
 ENC = "utf-8"
@@ -859,6 +883,7 @@ class PTMP:
         self.output_uuid = None  # TerminalLine currently subscribed
         self.pending = {}  # msg_id -> [event, result_parts]
         self.reader_started = False
+        self.reader_thread = None
         self.send_lock = threading.Lock()
         self.closed = threading.Event()
 
@@ -878,6 +903,13 @@ class PTMP:
             self.sock.close()
         except OSError:
             pass
+        # Join the reader instead of abandoning a daemon thread to
+        # interpreter shutdown. Shutdown above wakes its recv, so
+        # this returns promptly; the timeout only guards a socket
+        # that ignores shutdown. Never join ourselves.
+        thread = self.reader_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
 
     def _frame(self):
         while b"\0" not in self.buf:
@@ -933,7 +965,10 @@ class PTMP:
         if not self.reader_started:
             self.reader_started = True
             self.sock.settimeout(None)
-            threading.Thread(target=self._reader, daemon=True).start()
+            self.reader_thread = threading.Thread(
+                target=self._reader, daemon=True,
+                name="chasertty-ptmp-reader")
+            self.reader_thread.start()
 
     def connect(self):
         self._send([0, "PTMP", "1", "{" + str(uuid.uuid4()) + "}",
@@ -1623,7 +1658,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
     capture = {"active": False, "buf": "", "last": 0.0}
 
     def log(message):
-        print(f"[ChaserTTY] {message}", flush=True)
+        safe_log(message)
 
     def transcript(text):
         """Append cleaned output or a command to the device log.
@@ -1691,14 +1726,28 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
                 data = client.recv(4096)
                 if not data:
                     break
-                incoming.put(data)
+                # Bounded queue: if the session loop has ended, do
+                # not block forever on a full queue, or the join in
+                # the finally below can never complete.
+                while not client_dead.is_set():
+                    try:
+                        incoming.put(data, timeout=0.25)
+                        break
+                    except queue.Full:
+                        continue
         except OSError:
             pass
         finally:
             client_dead.set()
-            incoming.put(None)
+            try:
+                incoming.put_nowait(None)
+            except queue.Full:
+                pass
 
-    threading.Thread(target=read_client, daemon=True).start()
+    client_reader = threading.Thread(
+        target=read_client, daemon=True,
+        name="chasertty-client-reader")
+    client_reader.start()
 
     pt = None
     line = None
@@ -2841,6 +2890,7 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
             registry.release(selected_name, session_id)
         if pt is not None:
             pt.close()
+        client_dead.set()
         # Shutdown before close: a plain close can leave the reader
         # thread blocked in recv and PuTTY never sees the session end.
         try:
@@ -2851,6 +2901,11 @@ def handle_client(client, device_index=None, app_id=DEFAULT_APP_ID,
             client.close()
         except OSError:
             pass
+        # Managed shutdown: join the reader so no daemon thread is
+        # left printing into a finalizing interpreter (Python 3.13
+        # CI crash after all tests passed).
+        if client_reader is not threading.current_thread():
+            client_reader.join(timeout=2.0)
         log(f"session ended: {end_reason}")
 
 
@@ -2918,11 +2973,10 @@ def main(argv=None):
     server.listen(5)
     target = (f"device index {args.device_index}"
               if args.device_index is not None else "device menu")
-    print(f"[ChaserTTY] listening on 127.0.0.1:{args.port} -> {target}",
-          flush=True)
-    print("[ChaserTTY] PuTTY: Raw, 127.0.0.1, port "
-          f"{args.port}. Local echo Force off, local line editing "
-          "Force off. Ctrl+C to stop.", flush=True)
+    safe_log(f"listening on 127.0.0.1:{args.port} -> {target}")
+    safe_log("PuTTY: Raw, 127.0.0.1, port "
+             f"{args.port}. Local echo Force off, local line editing "
+             "Force off. Ctrl+C to stop.")
 
     def serve(listener, auto_index=None):
         while True:
@@ -2930,14 +2984,13 @@ def main(argv=None):
                 client, addr = listener.accept()
             except OSError:
                 return
-            print(f"[ChaserTTY] client {addr} auto={auto_index}",
-                  flush=True)
+            safe_log(f"client {addr} auto={auto_index}")
             threading.Thread(
                 target=handle_client,
                 args=(client, args.device_index, app_id, app_key),
                 kwargs={"auto_index": auto_index,
                         "device_ports": args.device_ports},
-                daemon=True).start()
+                daemon=True, name="chasertty-session").start()
 
     # One port per topology index: index 0 is 2331, index 7 is 2338.
     # Save a PuTTY session per device with its port and name. The
@@ -2952,20 +3005,20 @@ def main(argv=None):
             listener.bind(("127.0.0.1", port))
             listener.listen(5)
         except OSError as exc:
-            print(f"[ChaserTTY] device port {port} unavailable: {exc}",
-                  flush=True)
+            safe_log(f"device port {port} unavailable: {exc}")
             listener.close()
             continue
         threading.Thread(target=serve, args=(listener, index),
-                         daemon=True).start()
+                         daemon=True,
+                         name="chasertty-device-listener").start()
     if args.device_ports:
-        print(f"[ChaserTTY] device ports {DEVICE_PORT_BASE}-"
-              f"{DEVICE_PORT_BASE + min(args.device_ports, DEVICE_PORT_COUNT) - 1}, one per "
-              "topology index, shown in the menu.", flush=True)
+        safe_log(f"device ports {DEVICE_PORT_BASE}-"
+                 f"{DEVICE_PORT_BASE + min(args.device_ports, DEVICE_PORT_COUNT) - 1}, one per "
+                 "topology index, shown in the menu.")
     try:
         serve(server)
     except KeyboardInterrupt:
-        print("[ChaserTTY] stopped")
+        safe_log("stopped")
 
 
 if __name__ == "__main__":
