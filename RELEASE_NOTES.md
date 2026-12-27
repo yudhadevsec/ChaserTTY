@@ -1,3 +1,18 @@
+# ChaserTTY v0.3.3
+
+Python 3.13 shutdown fix. Set PuTTY local echo to Force off and
+local line editing to Force off before you connect.
+
+## Fixed
+
+- The bridge no longer risks a fatal stdout-lock crash while the
+  interpreter shuts down on Python 3.13. Session and reader
+  threads are joined when a session ends instead of being left
+  as abandoned daemons, and log lines are dropped once
+  interpreter finalization has started. CI on Python 3.13 had
+  all tests passing, then crashed during shutdown; the test
+  harness now also closes and joins every session it opens.
+
 # ChaserTTY v0.3.2
 
 Tab completion fix. Set PuTTY local echo to Force off and local

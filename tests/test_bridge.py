@@ -675,8 +675,18 @@ class ReconnectTest(unittest.TestCase):
             args=(accepted, 1, "net.chasertty.bridge", "test-key"),
             kwargs={"pt_port": pt_port, "reconnect_delay": 0.05,
                     "max_delay": 0.1},
-            daemon=True)
+            daemon=True, name="test-reconnect-session")
         thread.start()
+
+        def cleanup():
+            try:
+                client.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            client.close()
+            thread.join(timeout=5)
+
+        self.addCleanup(cleanup)
         return client, thread
 
     def test_reconnect_after_packet_tracer_closes(self):

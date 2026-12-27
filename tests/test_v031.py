@@ -169,6 +169,7 @@ class PhysicalMenuTest(unittest.TestCase):
         self.session = PuttySession(self.fake, log_dir="")
 
     def tearDown(self):
+        self.session.close()
         self.fake.stop()
 
     def test_menu_marks_and_refuses_without_cable(self):
@@ -227,6 +228,7 @@ class DialogGuardTest(unittest.TestCase):
                           s.full_text())
             self.assertIn("Ctrl+] returns", s.full_text())
         finally:
+            s.close()
             fake.stop()
 
     def test_answered_dialog_shows_no_guard(self):
@@ -244,6 +246,7 @@ class DialogGuardTest(unittest.TestCase):
             s.settle(0.8)
             self.assertNotIn("did not answer", s.full_text())
         finally:
+            s.close()
             fake.stop()
 
 
@@ -298,6 +301,7 @@ class PhysicalSessionGuardTest(unittest.TestCase):
             self.fake, log_dir="", console_check_interval=0.1)
 
     def tearDown(self):
+        self.session.close()
         self.fake.stop()
 
     def open_router(self):
@@ -356,6 +360,7 @@ class PhysicalSessionGuardTest(unittest.TestCase):
             self.assertTrue(s.wait_screen("05:44:00"), s.screen())
             self.assertNotIn("Console connection", s.full_text())
         finally:
+            s.close()
             fake.stop()
 
 
@@ -380,6 +385,7 @@ class SetupDialogTest(unittest.TestCase):
                 s.screen())
             self.assertIn("Ctrl+] returns", s.full_text())
         finally:
+            s.close()
             fake.stop()
 
     def test_setup_yes_yes_answers_forwarded(self):
@@ -410,6 +416,7 @@ class SetupDialogTest(unittest.TestCase):
             for answer in ("yes", "R1", "secretpass", "enablepass"):
                 self.assertIn(answer, fake.commands)
         finally:
+            s.close()
             fake.stop()
 
     def test_setup_stuck_shows_guard_not_cut(self):
@@ -432,6 +439,7 @@ class SetupDialogTest(unittest.TestCase):
                 s.screen())
             self.assertIn("Ctrl+] returns", s.full_text())
         finally:
+            s.close()
             fake.stop()
 
 
@@ -622,6 +630,7 @@ class SilentSessionGuardTest(unittest.TestCase):
             self.assertTrue(s.wait_screen("Select device"),
                             s.screen())
         finally:
+            s.close()
             fake.stop()
 
     def test_broadcast_reports_skipped_reason(self):
@@ -647,6 +656,7 @@ class SilentSessionGuardTest(unittest.TestCase):
                 "show clock",
                 fake.devices[2].get("commands", []))
         finally:
+            s.close()
             fake.stop()
 
 
